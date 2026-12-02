@@ -95,7 +95,7 @@ curl localhost:8080/api/incidents -H 'Authorization: Bearer dev-api-token'
 to `main`:
 
 - `cargo fmt --check`, `clippy -D warnings`, and `cargo test`
-- `helm lint` and `helm template`
+- `helm lint`
 - a Docker build
 
 Pushes to `main` publish `ghcr.io/<owner>/callmemaybe:latest` and `:sha-<short>`.
