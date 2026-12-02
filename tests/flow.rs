@@ -1,0 +1,560 @@
+//! End-to-end: Grafana webhook -> escalation calls -> phone ack -> resolve.
+
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64, Ordering},
+    Arc, Mutex, OnceLock, Weak,
+};
+
+use async_trait::async_trait;
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use callmemaybe::{
+    config::Config,
+    db::{status, Db},
+    escalation,
+    http::router,
+    provider::{Ack, CallRequest, CallbackRequest, CallbackResponse, VoiceProvider},
+    state::AppState,
+};
+use chrono::{DateTime, TimeDelta, Utc};
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct MockProvider {
+    calls: Mutex<Vec<(String, String)>>, // (to, message)
+    state: OnceLock<Weak<AppState>>,
+    /// While a call is "in flight", acknowledge every other open incident.
+    ack_others_during_call: AtomicBool,
+    /// While a call is "in flight", request shutdown.
+    shutdown_during_call: AtomicBool,
+    /// While a call is "in flight", make call_attempts unwritable.
+    break_db_during_call: AtomicBool,
+}
+
+#[async_trait]
+impl VoiceProvider for MockProvider {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    async fn place_call(&self, req: CallRequest<'_>) -> anyhow::Result<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((req.to.to_string(), req.message.to_string()));
+        let st = self.state.get().and_then(Weak::upgrade).unwrap();
+        if self.ack_others_during_call.load(Ordering::SeqCst) {
+            for inc in st.db.list(true, 100).await.unwrap() {
+                if inc.id != req.incident_id {
+                    st.db.acknowledge(&inc.id, "someone", 0).await.unwrap();
+                }
+            }
+        }
+        if self.shutdown_during_call.load(Ordering::SeqCst) {
+            st.shutdown.send_replace(true);
+        }
+        if self.break_db_during_call.load(Ordering::SeqCst) {
+            set_call_table_broken(&st, true).await;
+        }
+        Ok("call-1".into())
+    }
+
+    async fn handle_callback(&self, req: CallbackRequest<'_>) -> CallbackResponse {
+        let id = req
+            .path_and_query
+            .trim_start_matches("/callbacks/mock/ack/");
+        CallbackResponse {
+            status: StatusCode::OK,
+            content_type: "text/plain",
+            body: "acked".into(),
+            ack: Some(Ack {
+                incident_id: id.into(),
+                by: "+15550000002".into(),
+            }),
+        }
+    }
+}
+
+const CONFIG: &str = r#"
+server:
+  public_url: https://pager.example.com
+  webhook_token: hook-secret
+  api_token: api-secret
+database: { path: ":memory:" }
+provider: { type: log }
+people:
+  - { name: alice, phone: "+15550000001" }
+  - { name: bob, phone: "+15550000002" }
+  - { name: carol, phone: "+15550000003" }
+rotation:
+  start: 2020-01-06T00:00:00Z
+  shift_length: 7d
+  members: [alice, bob, carol]
+overrides:
+  # Pin the rotation so the test doesn't depend on today's date.
+  - { person: alice, start: 2000-01-01T00:00:00Z, end: 2100-01-01T00:00:00Z }
+escalation:
+  ack_timeout: 5m
+  steps:
+    - { target: oncall, attempts: 2 }
+    - { target: carol }
+"#;
+
+fn alert(status: &str, name: &str) -> String {
+    format!(
+        r#"{{
+          "status": "{status}",
+          "groupKey": "{{}}:{{alertname=\"{name}\"}}",
+          "title": "[FIRING:1] {name}",
+          "commonLabels": {{ "alertname": "{name}" }},
+          "commonAnnotations": {{ "summary": "db-1 disk is 99% full" }},
+          "alerts": [{{ "status": "{status}", "labels": {{ "alertname": "{name}" }}, "fingerprint": "f-{name}" }}]
+        }}"#
+    )
+}
+
+fn firing(status: &str) -> String {
+    alert(status, "DiskFull")
+}
+
+/// A clock frozen at `t`.
+fn at(t: DateTime<Utc>) -> impl Fn() -> DateTime<Utc> + Sync {
+    move || t
+}
+
+async fn setup() -> (Arc<AppState>, Arc<MockProvider>) {
+    let cfg = Config::parse(CONFIG).unwrap();
+    let db = Db::connect(":memory:").await.unwrap();
+    let provider = Arc::new(MockProvider::default());
+    let state = Arc::new(AppState::new(cfg, db, provider.clone()));
+    provider.state.set(Arc::downgrade(&state)).unwrap();
+    (state, provider)
+}
+
+async fn send(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: String,
+) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let resp = router(state.clone())
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, json)
+}
+
+fn calls(p: &MockProvider) -> Vec<String> {
+    p.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(to, _)| to.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn webhook_requires_token() {
+    let (state, _) = setup().await;
+    let (status, _) = send(&state, "POST", "/webhook/grafana", None, firing("firing")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("wrong"),
+        firing("firing"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn escalates_until_acknowledged() {
+    let (state, provider) = setup().await;
+    let (status, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    // Capture after the webhook so the incident is already due at t0.
+    let t0: DateTime<Utc> = Utc::now();
+    let mins = |m| t0 + TimeDelta::minutes(m);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["created"], true);
+    let id = body["incident"].as_str().unwrap().to_string();
+
+    // Repeat notification from Grafana is deduplicated.
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    assert_eq!(body["created"], false);
+    assert_eq!(body["incident"], id.as_str());
+
+    // First call goes to the on-call (alice) immediately.
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert_eq!(calls(&provider), ["+15550000001"]);
+    assert_eq!(
+        provider.calls.lock().unwrap()[0].1,
+        "Grafana alert: DiskFull. 1 alert firing. db-1 disk is 99% full"
+    );
+
+    // Nothing more happens before the ack timeout.
+    escalation::tick(&state, &at(mins(4))).await.unwrap();
+    assert_eq!(calls(&provider).len(), 1);
+
+    // Second attempt to alice, then escalate to carol.
+    escalation::tick(&state, &at(mins(5))).await.unwrap();
+    escalation::tick(&state, &at(mins(10))).await.unwrap();
+    assert_eq!(
+        calls(&provider),
+        ["+15550000001", "+15550000001", "+15550000003"]
+    );
+
+    // Carol presses 1 (via the provider callback).
+    let (status, _) = send(
+        &state,
+        "POST",
+        &format!("/callbacks/mock/ack/{id}"),
+        None,
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    assert_eq!(inc.status, status::ACKNOWLEDGED);
+
+    // No more calls after ack.
+    escalation::tick(&state, &at(mins(60))).await.unwrap();
+    assert_eq!(calls(&provider).len(), 3);
+
+    // Grafana resolves.
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("resolved"),
+    )
+    .await;
+    assert_eq!(body["incident"], id.as_str());
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    assert_eq!(inc.status, status::RESOLVED);
+
+    // API shows the call history.
+    let (status, body) = send(
+        &state,
+        "GET",
+        &format!("/api/incidents/{id}"),
+        Some("api-secret"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["calls"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn gives_up_after_last_step() {
+    let (state, provider) = setup().await;
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    // Capture after the webhook so the incident is already due at t0.
+    let t0 = Utc::now();
+    for m in [0, 5, 10, 15, 20, 25] {
+        escalation::tick(&state, &at(t0 + TimeDelta::minutes(m)))
+            .await
+            .unwrap();
+    }
+    // 2 x alice + 1 x carol, then exhausted (repeat = 0).
+    assert_eq!(calls(&provider).len(), 3);
+    assert!(state.db.due(i64::MAX).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resolve_stops_paging() {
+    let (state, provider) = setup().await;
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    // Capture after the webhook so the incident is already due at t0.
+    let t0 = Utc::now();
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("resolved"),
+    )
+    .await;
+    escalation::tick(&state, &at(t0 + TimeDelta::minutes(30)))
+        .await
+        .unwrap();
+    assert_eq!(calls(&provider).len(), 1);
+}
+
+#[tokio::test]
+async fn api_oncall_and_auth() {
+    let (state, _) = setup().await;
+    let (status, _) = send(&state, "GET", "/api/oncall", None, String::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = send(
+        &state,
+        "GET",
+        "/api/oncall",
+        Some("api-secret"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["oncall"]["person"]["name"], "alice");
+}
+
+// --- Review fixes -----------------------------------------------------------
+
+#[tokio::test]
+async fn rejects_unknown_status_without_resolving() {
+    let (state, _) = setup().await;
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap().to_string();
+
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firnig"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        inc.status,
+        status::TRIGGERED,
+        "typo'd status must not resolve the incident"
+    );
+}
+
+#[tokio::test]
+async fn does_not_call_incident_acked_during_batch() {
+    let (state, provider) = setup().await;
+    for name in ["DiskFull", "HighCPU"] {
+        send(
+            &state,
+            "POST",
+            "/webhook/grafana",
+            Some("hook-secret"),
+            alert("firing", name),
+        )
+        .await;
+    }
+    // Both are due; whichever is called first, the other gets acked mid-call.
+    provider
+        .ack_others_during_call
+        .store(true, Ordering::SeqCst);
+    escalation::tick(&state, &at(Utc::now())).await.unwrap();
+    assert_eq!(calls(&provider).len(), 1);
+}
+
+#[tokio::test]
+async fn ack_deadline_is_measured_from_after_the_call() {
+    let (state, _) = setup().await;
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap().to_string();
+
+    // Each clock read moves time forward a minute, like a slow provider.
+    let t0 = Utc::now();
+    let reads = AtomicI64::new(0);
+    let clock = || t0 + TimeDelta::minutes(reads.fetch_add(1, Ordering::SeqCst));
+    escalation::tick(&state, &clock).await.unwrap();
+
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    let calls = state.db.calls_for(&id).await.unwrap();
+    assert!(calls[0].created_at > t0.timestamp());
+    assert_eq!(inc.next_action_at, Some(calls[0].created_at + 5 * 60));
+}
+
+#[tokio::test]
+async fn shutdown_finishes_in_flight_call_but_starts_no_more() {
+    let (state, provider) = setup().await;
+    for name in ["DiskFull", "HighCPU"] {
+        send(
+            &state,
+            "POST",
+            "/webhook/grafana",
+            Some("hook-secret"),
+            alert("firing", name),
+        )
+        .await;
+    }
+    provider.shutdown_during_call.store(true, Ordering::SeqCst);
+
+    // run() must return on its own after the in-flight page is persisted.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        escalation::run(state.clone()),
+    )
+    .await
+    .expect("escalation loop should stop after shutdown");
+
+    assert_eq!(calls(&provider).len(), 1, "no new call after shutdown");
+    let open = state.db.list(true, 10).await.unwrap();
+    let called: Vec<_> = open.iter().filter(|i| i.attempt == 1).collect();
+    assert_eq!(
+        called.len(),
+        1,
+        "the in-flight call was recorded and advanced"
+    );
+    assert_eq!(state.db.calls_for(&called[0].id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_during_reload_prevents_call() {
+    let (state, provider) = setup().await;
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+
+    // tick reads the clock once for the due query, then again per incident
+    // (after the early shutdown check). Request shutdown on that second read,
+    // i.e. while the incident is being reloaded.
+    let t0 = Utc::now();
+    let reads = AtomicI64::new(0);
+    let st = state.clone();
+    let clock = move || {
+        if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            st.shutdown.send_replace(true);
+        }
+        t0
+    };
+    escalation::tick(&state, &clock).await.unwrap();
+    assert!(
+        calls(&provider).is_empty(),
+        "no call may start once shutdown is requested"
+    );
+}
+
+#[tokio::test]
+async fn webhook_without_group_key_is_rejected() {
+    let (state, _) = setup().await;
+    let body = r#"{"status":"firing","title":"[FIRING:1] X","alerts":[{"status":"firing","fingerprint":"f"}]}"#;
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        body.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(state.db.list(true, 10).await.unwrap().is_empty());
+}
+
+async fn set_call_table_broken(state: &AppState, broken: bool) {
+    let (from, to) = if broken {
+        ("call_attempts", "call_attempts_hidden")
+    } else {
+        ("call_attempts_hidden", "call_attempts")
+    };
+    sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unsaved_call_is_not_redialed_and_is_saved_later() {
+    let (state, provider) = setup().await;
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap().to_string();
+    let t0 = Utc::now();
+
+    // The call goes out, then every save attempt fails.
+    provider.break_db_during_call.store(true, Ordering::SeqCst);
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    provider.break_db_during_call.store(false, Ordering::SeqCst);
+    assert_eq!(calls(&provider).len(), 1);
+    assert!(state.has_pending_save(&id));
+
+    // Still due in the DB, but must not be dialed again while unsaved.
+    escalation::tick(&state, &at(t0 + TimeDelta::seconds(30)))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls(&provider).len(),
+        1,
+        "no re-dial while the save is pending"
+    );
+
+    // Database recovers: the held record is saved, with the original deadline.
+    set_call_table_broken(&state, false).await;
+    escalation::tick(&state, &at(t0 + TimeDelta::seconds(60)))
+        .await
+        .unwrap();
+    assert!(!state.has_pending_save(&id));
+    assert_eq!(calls(&provider).len(), 1);
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    let saved = state.db.calls_for(&id).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(inc.next_action_at, Some(saved[0].created_at + 5 * 60));
+}

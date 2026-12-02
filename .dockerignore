@@ -1,0 +1,7 @@
+target
+.git
+.serena
+charts
+*.db
+*.db-*
+config.yaml

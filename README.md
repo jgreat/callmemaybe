@@ -1,2 +1,128 @@
 # callmemaybe
+
 On call clone app - call me when we see an alert come in.
+
+A small, single-binary pager. Grafana sends alerts to it as webhooks, and it
+phones whoever is on call. The callee presses 1 to acknowledge; if nobody
+acknowledges, it calls again and escalates through a configured chain.
+
+```
+Grafana ──webhook──▶ callmemaybe ──REST──▶ Twilio ──☎──▶ on-call engineer
+                         ▲                                  │
+                         └──── /callbacks (pressed 1) ◀─────┘
+```
+
+## How it works
+
+- **Incidents.** One incident is opened per Grafana alert group (`groupKey`).
+  Repeat `firing` notifications update it without paging again. A `resolved`
+  notification closes it and stops any pending calls.
+- **Schedule.** A rotation steps through `rotation.members` once per
+  `shift_length`, starting at `rotation.start`. `overrides` replace the rotation
+  for a time window.
+- **Escalation.** Each step calls a target (`oncall`, `next` (the next person in
+  rotation), or a person's name) `attempts` times, waiting `ack_timeout` after
+  each call. After the last step, the whole chain runs again `repeat` more times,
+  then paging stops.
+- **Durability.** Incidents and escalation progress are stored in SQLite, so a
+  restart picks up where it left off.
+- **Providers.** Calling is done through the `VoiceProvider` trait
+  ([src/provider/mod.rs](src/provider/mod.rs)). Two providers are included:
+  `twilio`, and `log`, a dry run that places no calls.
+
+## Configuration
+
+See [config.example.yaml](config.example.yaml). Anywhere in the file, `${VAR}`
+is replaced with the value of environment variable `VAR`; use this for
+secrets. The config path comes from the first CLI argument, then
+`$CALLMEMAYBE_CONFIG`, and defaults to `config.yaml`.
+
+### Grafana
+
+Create a **Webhook** contact point:
+
+- URL: `https://<public_url>/webhook/grafana`
+- Authorization header: scheme `Bearer`, credentials = `webhook_token`
+
+Route the alerts that should page someone to that contact point. Grafana's
+group-by setting controls what counts as one incident.
+
+### Twilio
+
+1. Buy a voice-capable number and put it in `provider.from_number`.
+2. Set `account_sid` and `auth_token`.
+3. `server.public_url` must be reachable from the internet at exactly that URL.
+   Twilio signs the full callback URL, so a proxy that rewrites paths or hosts
+   breaks the signature check.
+
+## API
+
+Requires `Authorization: Bearer <api_token>`. If `api_token` is unset or empty,
+the API is disabled.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/oncall` | who is on call now, until when, and the backup |
+| GET | `/api/incidents[?all=true]` | open incidents (or all) |
+| GET | `/api/incidents/{id}` | incident plus its call attempts |
+| POST | `/api/incidents` | `{"title": "...", "summary": "..."}`: page now (useful for testing) |
+| POST | `/api/incidents/{id}/ack` | acknowledge (`{"by": "name"}` optional) |
+| POST | `/api/incidents/{id}/resolve` | resolve |
+
+`GET /healthz` is unauthenticated.
+
+## Development
+
+The easiest setup is the dev container ([.devcontainer/](.devcontainer/)). Open
+the repo in VS Code and choose **Reopen in Container**. You get the Rust
+toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml), plus clippy,
+rustfmt, rust-analyzer, helm, kubectl, and the host's Docker.
+
+```sh
+cargo test
+cargo run -- .devcontainer/config.dev.yaml   # log provider, no real calls
+
+# Simulate Grafana firing an alert:
+curl -X POST localhost:8080/webhook/grafana \
+  -H 'Authorization: Bearer dev-webhook-token' -H 'Content-Type: application/json' \
+  -d '{"status":"firing","groupKey":"demo","commonLabels":{"alertname":"DiskFull"},"alerts":[{"status":"firing"}]}'
+curl localhost:8080/api/incidents -H 'Authorization: Bearer dev-api-token'
+```
+
+## CI
+
+[.github/workflows/ci.yaml](.github/workflows/ci.yaml) runs on every PR and push
+to `main`:
+
+- `cargo fmt --check`, `clippy -D warnings`, and `cargo test`
+- `helm lint`
+- a Docker build
+
+Pushes to `main` publish `ghcr.io/<owner>/callmemaybe:latest` and `:sha-<short>`.
+Tags matching `v*` (for example `v0.2.0`) also publish `:0.2.0` and `:0.2`.
+
+### Releases
+
+1. Once a push to `main` passes CI, the `tag` job bumps the patch version and
+   pushes the new tag, for example `v0.1.3` to `v0.1.4`. To bump further, put
+   `#minor` or `#major` in the merge commit message.
+2. The new tag triggers CI again, which publishes the versioned image.
+3. The new tag also triggers [release.yaml](.github/workflows/release.yaml),
+   which creates a GitHub release with generated notes.
+
+Tagging needs a repository secret named `ACTIONS_TOKEN`: a fine-grained personal
+access token for this repository with **Contents: read and write**. GitHub does
+not let a tag pushed with the default `GITHUB_TOKEN` trigger other workflows.
+
+## Deploying (Kubernetes)
+
+```sh
+docker build -t ghcr.io/<you>/callmemaybe:0.1.0 .
+helm upgrade --install callmemaybe charts/callmemaybe -f my-values.yaml
+```
+
+Put the app config under `config:` in your values file. Secrets go in
+`secret.values` or in an existing Secret (`secret.existingSecret`); its keys
+become environment variables for `${VAR}` substitution. The Deployment is pinned
+to one replica with the `Recreate` strategy because SQLite and the escalation
+loop are single-instance.

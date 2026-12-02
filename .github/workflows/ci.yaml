@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      # Reads rust-toolchain.toml; also sets up the cargo cache.
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          rustflags: ""
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      # Checks out the repo itself and runs `helm lint` on every chart.
+      - uses: mobilecoinofficial/gh-actions/lint-helm@v0
+
+  image:
+    name: Container image
+    needs: [rust, helm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      # The mobilecoin docker action can only log in to Docker Hub, so log in
+      # to GHCR here; buildx picks up these credentials when pushing.
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+      # PRs build the image to prove it builds; main and v* tags push to GHCR.
+      - uses: mobilecoinofficial/gh-actions/docker@v0
+        with:
+          dockerfile: Dockerfile
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=ref,event=pr
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          push: ${{ github.event_name != 'pull_request' }}
+
+  # After a green build on main, bump the patch version tag (vX.Y.Z).
+  # Put #minor or #major in the merge commit message for a bigger bump.
+  # Uses a PAT (ACTIONS_TOKEN) because tags pushed with GITHUB_TOKEN don't
+  # trigger workflows; the new tag must trigger this CI (versioned image)
+  # and release.yaml.
+  tag:
+    name: Bump tag
+    needs: [image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/tag@v0
+        with:
+          github_token: ${{ secrets.ACTIONS_TOKEN }}

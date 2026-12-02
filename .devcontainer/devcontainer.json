@@ -1,0 +1,35 @@
+{
+  "name": "callmemaybe",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {},
+    "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": {
+      "minikube": "none"
+    }
+  },
+  "mounts": [
+    // Persist the cargo registry across container rebuilds.
+    "source=callmemaybe-cargo-registry,target=/usr/local/cargo/registry,type=volume"
+  ],
+  // Installs the toolchain pinned in rust-toolchain.toml and pre-fetches crates.
+  "postCreateCommand": "sudo chown -R vscode /usr/local/cargo/registry && rustup toolchain install && cargo fetch",
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": { "label": "callmemaybe" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "redhat.vscode-yaml",
+        "ms-kubernetes-tools.vscode-kubernetes-tools",
+        "github.vscode-github-actions"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "[rust]": { "editor.formatOnSave": true }
+      }
+    }
+  }
+}

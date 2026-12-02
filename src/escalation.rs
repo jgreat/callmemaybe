@@ -1,0 +1,233 @@
+//! The escalation loop.
+//!
+//! Each triggered incident carries a cursor (`cycle`, `step_index`,
+//! `attempt`) and a `next_action_at` deadline in the database, so escalation
+//! survives restarts. When the deadline passes and the incident is still
+//! un-acknowledged, we call the target of the current step, advance the cursor,
+//! and set the next deadline `ack_timeout` after the call was placed.
+//!
+//! Shutdown: once [`AppState::shutdown`] is set, no new call is started, but a
+//! call already in flight is finished and persisted before the loop exits, so a
+//! restart doesn't re-dial someone who was just called.
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Result;
+use chrono::{DateTime, TimeDelta, Utc};
+use tracing::{error, info, warn};
+
+use crate::{
+    db::{status, Cursor, Incident, NewCall},
+    provider::CallRequest,
+    state::AppState,
+};
+
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PERSIST_RETRIES: u32 = 3;
+const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Source of the current time; injectable so tests can control it.
+pub trait Clock: Fn() -> DateTime<Utc> + Sync {}
+impl<F: Fn() -> DateTime<Utc> + Sync> Clock for F {}
+
+/// Run until shutdown is requested. Returns only after any in-flight page
+/// has been persisted.
+pub async fn run(state: Arc<AppState>) {
+    let mut shutdown = state.shutdown.subscribe();
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        if let Err(e) = tick(&state, &Utc::now).await {
+            error!(error = format!("{e:#}"), "escalation tick failed");
+        }
+        tokio::select! {
+            _ = state.wake.notified() => {}
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            _ = shutdown.changed() => {}
+        }
+    }
+    retry_pending_saves(&state).await;
+    let unsaved = state.pending_saves.lock().unwrap().len();
+    if unsaved > 0 {
+        warn!(
+            unsaved,
+            "stopping with unsaved call records; those people may be called again after restart"
+        );
+    }
+    info!("escalation loop stopped");
+}
+
+/// Process every incident that is due.
+pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
+    retry_pending_saves(state).await;
+    for due in state.db.due(clock().timestamp()).await? {
+        if state.is_shutting_down() {
+            info!("shutdown requested; not starting new calls");
+            break;
+        }
+        // A call was already placed for this incident but isn't saved yet.
+        if state.has_pending_save(&due.id) {
+            continue;
+        }
+        // Re-read: it may have been acked/resolved while an earlier call in
+        // this batch was being placed.
+        let now = clock();
+        let Some(inc) = state.db.get(&due.id).await? else {
+            continue;
+        };
+        let still_due = inc.status == status::TRIGGERED
+            && inc.next_action_at.is_some_and(|t| t <= now.timestamp());
+        if !still_due {
+            continue;
+        }
+        if let Err(e) = page(state, &inc, now, clock).await {
+            error!(incident = %inc.id, error = format!("{e:#}"), "paging failed");
+        }
+    }
+    Ok(())
+}
+
+async fn page(
+    state: &AppState,
+    inc: &Incident,
+    now: DateTime<Utc>,
+    clock: &impl Clock,
+) -> Result<()> {
+    let esc = &state.config.escalation;
+    let mut step = inc.step_index as usize;
+    let mut attempt = inc.attempt as u32;
+    let mut cycle = inc.cycle as u32;
+
+    if step >= esc.steps.len() {
+        if cycle < esc.repeat {
+            cycle += 1;
+            step = 0;
+            attempt = 0;
+        } else {
+            warn!(
+                incident = %inc.id,
+                title = %inc.title,
+                "escalation exhausted with no acknowledgement; giving up"
+            );
+            let done = Cursor {
+                step_index: step as i64,
+                attempt: attempt as i64,
+                cycle: cycle as i64,
+                next_action_at: None,
+            };
+            return state.db.advance(&inc.id, &done).await;
+        }
+    }
+
+    // Shutdown may have been requested while we were reloading the incident.
+    if state.is_shutting_down() {
+        info!(incident = %inc.id, "shutdown requested; not starting call");
+        return Ok(());
+    }
+
+    let person = state.schedule.resolve(&esc.steps[step].target, now);
+    info!(
+        incident = %inc.id,
+        person = %person.name,
+        step,
+        attempt = attempt + 1,
+        cycle,
+        "calling"
+    );
+    let result = state
+        .provider
+        .place_call(CallRequest {
+            incident_id: &inc.id,
+            to: &person.phone,
+            message: &inc.summary,
+        })
+        .await;
+
+    // The provider request can be slow; time everything after it from now.
+    let called_at = clock();
+    let (call_id, err) = match result {
+        Ok(id) => (Some(id), None),
+        Err(e) => {
+            // Don't stall on a failing call: record it and keep escalating.
+            let msg = format!("{e:#}");
+            error!(incident = %inc.id, person = %person.name, error = %msg, "call failed");
+            (None, Some(msg))
+        }
+    };
+
+    attempt += 1;
+    if attempt >= esc.steps[step].attempts {
+        step += 1;
+        attempt = 0;
+    }
+    let timeout = TimeDelta::from_std(esc.ack_timeout)?;
+    let call = NewCall {
+        incident_id: inc.id.clone(),
+        person: person.name.clone(),
+        phone: person.phone.clone(),
+        provider_call_id: call_id,
+        error: err,
+        at: called_at.timestamp(),
+    };
+    let cursor = Cursor {
+        step_index: step as i64,
+        attempt: attempt as i64,
+        cycle: cycle as i64,
+        next_action_at: Some((called_at + timeout).timestamp()),
+    };
+
+    // The call has already been placed, so retry saving it rather than
+    // letting the incident stay due (which would dial the person again).
+    let mut tries = 0;
+    loop {
+        match state.db.record_call_and_advance(&call, &cursor).await {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < PERSIST_RETRIES => {
+                tries += 1;
+                warn!(incident = %inc.id, error = format!("{e:#}"), tries, "saving call failed; retrying");
+                tokio::time::sleep(PERSIST_RETRY_DELAY * tries).await;
+            }
+            Err(e) => {
+                // Keep it in memory: tick() retries the save first and won't
+                // dial this incident again until it succeeds.
+                state
+                    .pending_saves
+                    .lock()
+                    .unwrap()
+                    .insert(inc.id.clone(), (call, cursor));
+                return Err(e.context(
+                    "saving call record failed; holding it and pausing this incident until saved",
+                ));
+            }
+        }
+    }
+}
+
+/// Retry saving calls whose earlier save failed.
+async fn retry_pending_saves(state: &AppState) {
+    let pending: Vec<(NewCall, Cursor)> = state
+        .pending_saves
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    for (call, cursor) in pending {
+        match state.db.record_call_and_advance(&call, &cursor).await {
+            Ok(()) => {
+                state
+                    .pending_saves
+                    .lock()
+                    .unwrap()
+                    .remove(&call.incident_id);
+                info!(incident = %call.incident_id, "saved previously failed call record");
+            }
+            Err(e) => warn!(
+                incident = %call.incident_id,
+                error = format!("{e:#}"),
+                "call record still not saved; incident stays paused"
+            ),
+        }
+    }
+}

@@ -1,0 +1,88 @@
+image:
+  repository: ghcr.io/jgreat/callmemaybe
+  tag: ""            # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Environment variables substituted into `config` as ${NAME}.
+secret:
+  # Use an existing Secret instead of creating one. Its keys become env vars.
+  existingSecret: ""
+  # Used only when existingSecret is empty.
+  values:
+    WEBHOOK_TOKEN: ""
+    API_TOKEN: ""
+    TWILIO_ACCOUNT_SID: ""
+    TWILIO_AUTH_TOKEN: ""
+
+# Rendered verbatim to /etc/callmemaybe/config.yaml. See config.example.yaml.
+config:
+  server:
+    listen: 0.0.0.0:8080
+    public_url: https://callmemaybe.example.com
+    webhook_token: "${WEBHOOK_TOKEN}"
+    api_token: "${API_TOKEN}"
+  database:
+    path: /data/callmemaybe.db
+  provider:
+    type: log
+    # type: twilio
+    # account_sid: "${TWILIO_ACCOUNT_SID}"
+    # auth_token: "${TWILIO_AUTH_TOKEN}"
+    # from_number: "+15550000000"
+  people:
+    - name: alice
+      phone: "+15550000001"
+    - name: bob
+      phone: "+15550000002"
+  rotation:
+    start: "2026-12-07T09:00:00-06:00"
+    shift_length: 7d
+    members: [alice, bob]
+  overrides: []
+  escalation:
+    ack_timeout: 5m
+    steps:
+      - target: oncall
+        attempts: 2
+      - target: next
+    repeat: 1
+
+logFormat: json
+logLevel: info
+
+# SQLite lives here. The app must run as a single replica.
+persistence:
+  enabled: true
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  size: 1Gi
+  existingClaim: ""
+
+service:
+  type: ClusterIP
+  port: 80
+
+# The voice provider must reach /callbacks from the internet, and Grafana
+# must reach /webhook. Don't rewrite paths: Twilio signs the exact URL.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  host: callmemaybe.example.com
+  tls: []
+  #  - secretName: callmemaybe-tls
+  #    hosts: [callmemaybe.example.com]
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

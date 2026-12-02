@@ -1,0 +1,6 @@
+apiVersion: v2
+name: callmemaybe
+description: Lightweight on-call pager that phones whoever is on call when Grafana alerts fire.
+type: application
+version: 0.0.1
+appVersion: "0.0.1"
