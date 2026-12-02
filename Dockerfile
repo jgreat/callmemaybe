@@ -15,5 +15,6 @@ FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /src/target/release/callmemaybe /usr/local/bin/callmemaybe
 ENV CALLMEMAYBE_CONFIG=/etc/callmemaybe/config.yaml
 EXPOSE 8080
-USER nonroot:nonroot
+# distroless "nonroot"; numeric so runAsNonRoot can verify it.
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/callmemaybe"]

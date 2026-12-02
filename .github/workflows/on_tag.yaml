@@ -1,0 +1,57 @@
+name: On Tag
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  image:
+    name: Binary Build and Container Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      # The mobilecoin docker action can only log in to Docker Hub, so log in
+      # to GHCR here; buildx picks up these credentials when pushing.
+      - name: Log in to GHCR
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+      - uses: mobilecoinofficial/gh-actions/docker@v0
+        with:
+          dockerfile: Dockerfile
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=true
+          tags: |
+            type=sha,format=short
+            type=raw,value=${{ github.ref_name }}
+
+  publish-helm:
+    needs: [image]
+    name: Publish helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      - uses: mobilecoinofficial/gha-k8s-toolbox@v1
+        with:
+          action: helm-publish-oci
+          chart_app_version: ${{ github.ref_name }}
+          chart_path: charts/callmemaybe
+          chart_repo: ghcr.io/${{ github.repository_owner }}/charts
+          chart_repo_password: ${{ github.token }}
+          chart_repo_username: ${{ github.actor }}
+          chart_version: ${{ github.ref_name }}
+
+  gh-release:
+    needs: [publish-helm]
+    name: GitHub release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      - uses: mobilecoinofficial/gh-actions/gh-release@v0
+        with:
+          generate_release_notes: true

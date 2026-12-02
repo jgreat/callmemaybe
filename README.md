@@ -89,6 +89,21 @@ curl -X POST localhost:8080/webhook/grafana \
 curl localhost:8080/api/incidents -H 'Authorization: Bearer dev-api-token'
 ```
 
+### Lint checks
+
+[scripts/lint.sh](scripts/lint.sh) runs `cargo sort`, `cargo fmt`,
+`cargo clippy -D warnings`, `helm lint`, hadolint and actionlint: the same
+checks CI runs. The dev container installs every tool it needs. Elsewhere you
+need `cargo`, `helm`, `hadolint` and `actionlint` on your PATH, plus
+`cargo install cargo-sort --locked`.
+
+```sh
+scripts/lint.sh         # check everything
+scripts/lint.sh --fix   # let cargo sort and cargo fmt fix files first
+```
+
+To run it before every commit: `ln -s ../../scripts/lint.sh .git/hooks/pre-commit`.
+
 ## CI
 
 [.github/workflows/ci.yaml](.github/workflows/ci.yaml) runs on every PR and push

@@ -11,8 +11,9 @@
     // Persist the cargo registry across container rebuilds.
     "source=callmemaybe-cargo-registry,target=/usr/local/cargo/registry,type=volume"
   ],
-  // Installs the toolchain pinned in rust-toolchain.toml and pre-fetches crates.
-  "postCreateCommand": "sudo chown -R vscode /usr/local/cargo/registry && rustup toolchain install && cargo fetch",
+  // Installs the toolchain pinned in rust-toolchain.toml, pre-fetches crates,
+  // installs cargo-sort, and installs hadolint and actionlint.
+  "postCreateCommand": "sudo chown -R vscode /usr/local/cargo/registry && rustup toolchain install && cargo fetch && cargo install cargo-sort --locked && .devcontainer/install-tools.sh",
   "forwardPorts": [8080],
   "portsAttributes": {
     "8080": { "label": "callmemaybe" }
