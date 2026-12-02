@@ -214,14 +214,41 @@ impl Config {
         for m in &self.rotation.members {
             known(m, "rotation.members")?;
         }
+        // Scheduling math is in whole seconds; reject anything it would truncate.
         if self.rotation.shift_length < Duration::from_secs(60) {
             bail!("rotation.shift_length must be at least 1m");
+        }
+        if self.rotation.shift_length.subsec_nanos() != 0 {
+            bail!("rotation.shift_length must be a whole number of seconds");
+        }
+        if self.rotation.start.timestamp_subsec_nanos() != 0 {
+            bail!("rotation.start must not have fractional seconds");
         }
 
         for (i, o) in self.overrides.iter().enumerate() {
             known(&o.person, &format!("overrides[{i}]"))?;
             if o.end <= o.start {
                 bail!("overrides[{i}] end must be after start");
+            }
+        }
+
+        if let ProviderConfig::Twilio {
+            account_sid,
+            auth_token,
+            from_number,
+            ..
+        } = &self.provider
+        {
+            if account_sid.trim().is_empty() {
+                bail!("provider.account_sid must not be empty");
+            }
+            // An empty token would make callback signatures forgeable
+            // (HMAC with a publicly known empty key).
+            if auth_token.trim().is_empty() {
+                bail!("provider.auth_token must not be empty");
+            }
+            if !is_e164(from_number) {
+                bail!("provider.from_number {from_number:?} must be E.164 (e.g. +15551234567)");
             }
         }
 
@@ -358,6 +385,41 @@ escalation:
         ] {
             assert!(!is_e164(bad), "{bad} should be invalid");
         }
+    }
+
+    #[test]
+    fn rejects_blank_twilio_credentials() {
+        let twilio = |sid: &str, token: &str, from: &str| {
+            SAMPLE.replace(
+                "provider:\n  type: log",
+                &format!(
+                    "provider:\n  type: twilio\n  account_sid: \"{sid}\"\n  auth_token: \"{token}\"\n  from_number: \"{from}\""
+                ),
+            )
+        };
+        Config::parse(&twilio("AC1", "tok", "+15550000000")).unwrap();
+        for (bad, what) in [
+            (twilio("AC1", "", "+15550000000"), "auth_token"),
+            (twilio("AC1", "  ", "+15550000000"), "auth_token"),
+            (twilio("", "tok", "+15550000000"), "account_sid"),
+            (twilio("AC1", "tok", "5550000000"), "from_number"),
+        ] {
+            let err = format!("{:#}", Config::parse(&bad).unwrap_err());
+            assert!(err.contains(what), "{what}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_fractional_seconds_in_rotation() {
+        let err =
+            Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 60.5s")).unwrap_err();
+        assert!(format!("{err:#}").contains("whole number of seconds"));
+        let err = Config::parse(&SAMPLE.replace(
+            "start: 2026-01-05T09:00:00-06:00",
+            "start: 2026-01-05T09:00:00.5-06:00",
+        ))
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("fractional seconds"));
     }
 
     #[test]

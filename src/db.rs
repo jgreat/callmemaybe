@@ -97,14 +97,14 @@ pub struct Cursor {
     pub next_action_at: Option<i64>,
 }
 
-/// A call attempt to record.
+/// A call attempt to record. Owned, so a failed save can be kept and retried.
 #[derive(Debug, Clone)]
-pub struct NewCall<'a> {
-    pub incident_id: &'a str,
-    pub person: &'a str,
-    pub phone: &'a str,
-    pub provider_call_id: Option<&'a str>,
-    pub error: Option<&'a str>,
+pub struct NewCall {
+    pub incident_id: String,
+    pub person: String,
+    pub phone: String,
+    pub provider_call_id: Option<String>,
+    pub error: Option<String>,
     pub at: i64,
 }
 
@@ -161,6 +161,11 @@ impl Db {
             .await
             .context("applying schema")?;
         Ok(Self { pool })
+    }
+
+    /// The underlying pool (used by tests to simulate database failures).
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -296,7 +301,7 @@ impl Db {
     /// the incident is still due (which would re-dial the same person).
     /// The call is always recorded; the cursor only moves if the incident is
     /// still triggered.
-    pub async fn record_call_and_advance(&self, call: &NewCall<'_>, cursor: &Cursor) -> Result<()> {
+    pub async fn record_call_and_advance(&self, call: &NewCall, cursor: &Cursor) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
@@ -304,15 +309,15 @@ impl Db {
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
         )
-        .bind(call.incident_id)
-        .bind(call.person)
-        .bind(call.phone)
-        .bind(call.provider_call_id)
-        .bind(call.error)
+        .bind(&call.incident_id)
+        .bind(&call.person)
+        .bind(&call.phone)
+        .bind(&call.provider_call_id)
+        .bind(&call.error)
         .bind(call.at)
         .execute(&mut *tx)
         .await?;
-        advance_query(call.incident_id, cursor)
+        advance_query(&call.incident_id, cursor)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -383,10 +388,10 @@ mod tests {
         let db = Db::connect(":memory:").await.unwrap();
         let (a, _) = db.upsert_firing("g1", "t", "s", 100).await.unwrap();
         let call = NewCall {
-            incident_id: &a.id,
-            person: "alice",
-            phone: "+15550000001",
-            provider_call_id: Some("CA1"),
+            incident_id: a.id.clone(),
+            person: "alice".into(),
+            phone: "+15550000001".into(),
+            provider_call_id: Some("CA1".into()),
             error: None,
             at: 110,
         };

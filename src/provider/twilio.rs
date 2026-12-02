@@ -36,6 +36,9 @@ pub struct Twilio {
 
 impl Twilio {
     pub fn new(s: TwilioSettings) -> Result<Self> {
+        if s.auth_token.trim().is_empty() {
+            bail!("Twilio auth token must not be empty (callback signatures would be forgeable)");
+        }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()?;
@@ -195,6 +198,7 @@ pub fn compute_signature(auth_token: &str, url: &str, params: &[(String, String)
 
 fn verify_signature(auth_token: &str, url: &str, params: &[(String, String)], sig: &str) -> bool {
     !sig.is_empty()
+        && !auth_token.is_empty()
         && compute_signature(auth_token, url, params)
             .as_bytes()
             .ct_eq(sig.as_bytes())

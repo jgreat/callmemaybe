@@ -30,6 +30,8 @@ struct MockProvider {
     ack_others_during_call: AtomicBool,
     /// While a call is "in flight", request shutdown.
     shutdown_during_call: AtomicBool,
+    /// While a call is "in flight", make call_attempts unwritable.
+    break_db_during_call: AtomicBool,
 }
 
 #[async_trait]
@@ -53,6 +55,9 @@ impl VoiceProvider for MockProvider {
         }
         if self.shutdown_during_call.load(Ordering::SeqCst) {
             st.shutdown.send_replace(true);
+        }
+        if self.break_db_during_call.load(Ordering::SeqCst) {
+            set_call_table_broken(&st, true).await;
         }
         Ok("call-1".into())
     }
@@ -181,9 +186,6 @@ async fn webhook_requires_token() {
 #[tokio::test]
 async fn escalates_until_acknowledged() {
     let (state, provider) = setup().await;
-    let t0: DateTime<Utc> = Utc::now();
-    let mins = |m| t0 + TimeDelta::minutes(m);
-
     let (status, body) = send(
         &state,
         "POST",
@@ -192,6 +194,9 @@ async fn escalates_until_acknowledged() {
         firing("firing"),
     )
     .await;
+    // Capture after the webhook so the incident is already due at t0.
+    let t0: DateTime<Utc> = Utc::now();
+    let mins = |m| t0 + TimeDelta::minutes(m);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["created"], true);
     let id = body["incident"].as_str().unwrap().to_string();
@@ -274,7 +279,6 @@ async fn escalates_until_acknowledged() {
 #[tokio::test]
 async fn gives_up_after_last_step() {
     let (state, provider) = setup().await;
-    let t0 = Utc::now();
     send(
         &state,
         "POST",
@@ -283,6 +287,8 @@ async fn gives_up_after_last_step() {
         firing("firing"),
     )
     .await;
+    // Capture after the webhook so the incident is already due at t0.
+    let t0 = Utc::now();
     for m in [0, 5, 10, 15, 20, 25] {
         escalation::tick(&state, &at(t0 + TimeDelta::minutes(m)))
             .await
@@ -296,7 +302,6 @@ async fn gives_up_after_last_step() {
 #[tokio::test]
 async fn resolve_stops_paging() {
     let (state, provider) = setup().await;
-    let t0 = Utc::now();
     send(
         &state,
         "POST",
@@ -305,6 +310,8 @@ async fn resolve_stops_paging() {
         firing("firing"),
     )
     .await;
+    // Capture after the webhook so the incident is already due at t0.
+    let t0 = Utc::now();
     escalation::tick(&state, &at(t0)).await.unwrap();
     send(
         &state,
@@ -494,4 +501,60 @@ async fn webhook_without_group_key_is_rejected() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(state.db.list(true, 10).await.unwrap().is_empty());
+}
+
+async fn set_call_table_broken(state: &AppState, broken: bool) {
+    let (from, to) = if broken {
+        ("call_attempts", "call_attempts_hidden")
+    } else {
+        ("call_attempts_hidden", "call_attempts")
+    };
+    sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unsaved_call_is_not_redialed_and_is_saved_later() {
+    let (state, provider) = setup().await;
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap().to_string();
+    let t0 = Utc::now();
+
+    // The call goes out, then every save attempt fails.
+    provider.break_db_during_call.store(true, Ordering::SeqCst);
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    provider.break_db_during_call.store(false, Ordering::SeqCst);
+    assert_eq!(calls(&provider).len(), 1);
+    assert!(state.has_pending_save(&id));
+
+    // Still due in the DB, but must not be dialed again while unsaved.
+    escalation::tick(&state, &at(t0 + TimeDelta::seconds(30)))
+        .await
+        .unwrap();
+    assert_eq!(
+        calls(&provider).len(),
+        1,
+        "no re-dial while the save is pending"
+    );
+
+    // Database recovers: the held record is saved, with the original deadline.
+    set_call_table_broken(&state, false).await;
+    escalation::tick(&state, &at(t0 + TimeDelta::seconds(60)))
+        .await
+        .unwrap();
+    assert!(!state.has_pending_save(&id));
+    assert_eq!(calls(&provider).len(), 1);
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    let saved = state.db.calls_for(&id).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(inc.next_action_at, Some(saved[0].created_at + 5 * 60));
 }

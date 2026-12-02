@@ -47,15 +47,28 @@ pub async fn run(state: Arc<AppState>) {
             _ = shutdown.changed() => {}
         }
     }
+    retry_pending_saves(&state).await;
+    let unsaved = state.pending_saves.lock().unwrap().len();
+    if unsaved > 0 {
+        warn!(
+            unsaved,
+            "stopping with unsaved call records; those people may be called again after restart"
+        );
+    }
     info!("escalation loop stopped");
 }
 
 /// Process every incident that is due.
 pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
+    retry_pending_saves(state).await;
     for due in state.db.due(clock().timestamp()).await? {
         if state.is_shutting_down() {
             info!("shutdown requested; not starting new calls");
             break;
+        }
+        // A call was already placed for this incident but isn't saved yet.
+        if state.has_pending_save(&due.id) {
+            continue;
         }
         // Re-read: it may have been acked/resolved while an earlier call in
         // this batch was being placed.
@@ -150,11 +163,11 @@ async fn page(
     }
     let timeout = TimeDelta::from_std(esc.ack_timeout)?;
     let call = NewCall {
-        incident_id: &inc.id,
-        person: &person.name,
-        phone: &person.phone,
-        provider_call_id: call_id.as_deref(),
-        error: err.as_deref(),
+        incident_id: inc.id.clone(),
+        person: person.name.clone(),
+        phone: person.phone.clone(),
+        provider_call_id: call_id,
+        error: err,
         at: called_at.timestamp(),
     };
     let cursor = Cursor {
@@ -175,7 +188,46 @@ async fn page(
                 warn!(incident = %inc.id, error = format!("{e:#}"), tries, "saving call failed; retrying");
                 tokio::time::sleep(PERSIST_RETRY_DELAY * tries).await;
             }
-            Err(e) => return Err(e.context("saving call record after retries")),
+            Err(e) => {
+                // Keep it in memory: tick() retries the save first and won't
+                // dial this incident again until it succeeds.
+                state
+                    .pending_saves
+                    .lock()
+                    .unwrap()
+                    .insert(inc.id.clone(), (call, cursor));
+                return Err(e.context(
+                    "saving call record failed; holding it and pausing this incident until saved",
+                ));
+            }
+        }
+    }
+}
+
+/// Retry saving calls whose earlier save failed.
+async fn retry_pending_saves(state: &AppState) {
+    let pending: Vec<(NewCall, Cursor)> = state
+        .pending_saves
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    for (call, cursor) in pending {
+        match state.db.record_call_and_advance(&call, &cursor).await {
+            Ok(()) => {
+                state
+                    .pending_saves
+                    .lock()
+                    .unwrap()
+                    .remove(&call.incident_id);
+                info!(incident = %call.incident_id, "saved previously failed call record");
+            }
+            Err(e) => warn!(
+                incident = %call.incident_id,
+                error = format!("{e:#}"),
+                "call record still not saved; incident stays paused"
+            ),
         }
     }
 }
