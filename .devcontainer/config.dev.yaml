@@ -1,0 +1,34 @@
+# Local development config: no real calls (log provider), fixed dev tokens.
+#   cargo run -- .devcontainer/config.dev.yaml
+server:
+  listen: 0.0.0.0:8080
+  public_url: http://localhost:8080
+  webhook_token: dev-webhook-token
+  api_token: dev-api-token
+
+database:
+  path: callmemaybe.db
+
+provider:
+  type: log
+
+people:
+  - name: alice
+    phone: "+15550000001"
+  - name: bob
+    phone: "+15550000002"
+
+rotation:
+  start: 2026-01-05T09:00:00Z
+  shift_length: 7d
+  members: [alice, bob]
+
+overrides: []
+
+escalation:
+  ack_timeout: 1m
+  steps:
+    - target: oncall
+      attempts: 2
+    - target: next
+  repeat: 0

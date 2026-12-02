@@ -73,11 +73,33 @@ the API is disabled.
 
 ## Development
 
+The easiest setup is the dev container ([.devcontainer/](.devcontainer/)). Open
+the repo in VS Code and choose **Reopen in Container**. You get the Rust
+toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml), plus clippy,
+rustfmt, rust-analyzer, helm, kubectl, and the host's Docker.
+
 ```sh
 cargo test
-cp config.example.yaml config.yaml   # set provider.type: log for a dry run
-WEBHOOK_TOKEN=x API_TOKEN=y TWILIO_ACCOUNT_SID=x TWILIO_AUTH_TOKEN=x cargo run
+cargo run -- .devcontainer/config.dev.yaml   # log provider, no real calls
+
+# Simulate Grafana firing an alert:
+curl -X POST localhost:8080/webhook/grafana \
+  -H 'Authorization: Bearer dev-webhook-token' -H 'Content-Type: application/json' \
+  -d '{"status":"firing","groupKey":"demo","commonLabels":{"alertname":"DiskFull"},"alerts":[{"status":"firing"}]}'
+curl localhost:8080/api/incidents -H 'Authorization: Bearer dev-api-token'
 ```
+
+## CI
+
+[.github/workflows/ci.yaml](.github/workflows/ci.yaml) runs on every PR and push
+to `main`:
+
+- `cargo fmt --check`, `clippy -D warnings`, and `cargo test`
+- `helm lint` and `helm template`
+- a Docker build
+
+Pushes to `main` publish `ghcr.io/<owner>/callmemaybe:latest` and `:sha-<short>`.
+Tags matching `v*` (for example `v0.2.0`) also publish `:0.2.0` and `:0.2`.
 
 ## Deploying (Kubernetes)
 

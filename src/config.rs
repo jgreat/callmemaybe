@@ -320,8 +320,8 @@ escalation:
         ] {
             std::env::set_var(v, "x");
         }
-        let raw = include_str!("../config.example.yaml");
-        Config::parse(raw).unwrap();
+        Config::parse(include_str!("../config.example.yaml")).unwrap();
+        Config::parse(include_str!("../.devcontainer/config.dev.yaml")).unwrap();
     }
 
     #[test]
