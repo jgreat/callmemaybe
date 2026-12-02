@@ -101,6 +101,19 @@ to `main`:
 Pushes to `main` publish `ghcr.io/<owner>/callmemaybe:latest` and `:sha-<short>`.
 Tags matching `v*` (for example `v0.2.0`) also publish `:0.2.0` and `:0.2`.
 
+### Releases
+
+1. Once a push to `main` passes CI, the `tag` job bumps the patch version and
+   pushes the new tag, for example `v0.1.3` to `v0.1.4`. To bump further, put
+   `#minor` or `#major` in the merge commit message.
+2. The new tag triggers CI again, which publishes the versioned image.
+3. The new tag also triggers [release.yaml](.github/workflows/release.yaml),
+   which creates a GitHub release with generated notes.
+
+Tagging needs a repository secret named `ACTIONS_TOKEN`: a fine-grained personal
+access token for this repository with **Contents: read and write**. GitHub does
+not let a tag pushed with the default `GITHUB_TOKEN` trigger other workflows.
+
 ## Deploying (Kubernetes)
 
 ```sh

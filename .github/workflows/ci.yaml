@@ -64,3 +64,18 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
           push: ${{ github.event_name != 'pull_request' }}
+
+  # After a green build on main, bump the patch version tag (vX.Y.Z).
+  # Put #minor or #major in the merge commit message for a bigger bump.
+  # Uses a PAT (ACTIONS_TOKEN) because tags pushed with GITHUB_TOKEN don't
+  # trigger workflows; the new tag must trigger this CI (versioned image)
+  # and release.yaml.
+  tag:
+    name: Bump tag
+    needs: [image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/tag@v0
+        with:
+          github_token: ${{ secrets.ACTIONS_TOKEN }}
