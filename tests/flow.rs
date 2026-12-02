@@ -448,3 +448,50 @@ async fn shutdown_finishes_in_flight_call_but_starts_no_more() {
     );
     assert_eq!(state.db.calls_for(&called[0].id).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn shutdown_during_reload_prevents_call() {
+    let (state, provider) = setup().await;
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+
+    // tick reads the clock once for the due query, then again per incident
+    // (after the early shutdown check). Request shutdown on that second read,
+    // i.e. while the incident is being reloaded.
+    let t0 = Utc::now();
+    let reads = AtomicI64::new(0);
+    let st = state.clone();
+    let clock = move || {
+        if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+            st.shutdown.send_replace(true);
+        }
+        t0
+    };
+    escalation::tick(&state, &clock).await.unwrap();
+    assert!(
+        calls(&provider).is_empty(),
+        "no call may start once shutdown is requested"
+    );
+}
+
+#[tokio::test]
+async fn webhook_without_group_key_is_rejected() {
+    let (state, _) = setup().await;
+    let body = r#"{"status":"firing","title":"[FIRING:1] X","alerts":[{"status":"firing","fingerprint":"f"}]}"#;
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        body.into(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(state.db.list(true, 10).await.unwrap().is_empty());
+}

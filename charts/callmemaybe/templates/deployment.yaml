@@ -52,7 +52,7 @@ spec:
                 name: {{ include "callmemaybe.secretName" . }}
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: {{ include "callmemaybe.port" . }}
           readinessProbe:
             httpGet:
               path: /healthz

@@ -163,8 +163,11 @@ impl Config {
     }
 
     pub fn parse(raw: &str) -> Result<Self> {
-        let expanded = expand_env(raw)?;
-        let mut cfg: Config = serde_yaml::from_str(&expanded).context("parsing YAML")?;
+        // Parse first, then substitute inside string values, so env values
+        // containing quotes, backslashes, `#`, etc. are taken literally.
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(raw).context("parsing YAML")?;
+        expand_env_in(&mut doc)?;
+        let mut cfg: Config = serde_yaml::from_value(doc).context("reading config")?;
         cfg.server.public_url = cfg.server.public_url.trim_end_matches('/').to_string();
         // An empty API token (e.g. unset secret) means "API disabled".
         cfg.server.api_token = cfg.server.api_token.take().filter(|t| !t.trim().is_empty());
@@ -251,22 +254,23 @@ fn is_e164(phone: &str) -> bool {
         && !digits.starts_with('0')
 }
 
-/// Replace `${VAR}` with the value of environment variable `VAR`.
-/// Full-line YAML comments are left untouched.
-fn expand_env(input: &str) -> Result<String> {
-    let mut out = String::with_capacity(input.len());
-    for line in input.split_inclusive('\n') {
-        if line.trim_start().starts_with('#') {
-            out.push_str(line);
-        } else {
-            expand_line(line, &mut out)?;
-        }
+/// Replace `${VAR}` in every string value (not keys) of a parsed YAML document.
+fn expand_env_in(v: &mut serde_yaml::Value) -> Result<()> {
+    use serde_yaml::Value;
+    match v {
+        Value::String(s) if s.contains("${") => *s = expand_env(s)?,
+        Value::Sequence(items) => items.iter_mut().try_for_each(expand_env_in)?,
+        Value::Mapping(map) => map.values_mut().try_for_each(expand_env_in)?,
+        Value::Tagged(t) => expand_env_in(&mut t.value)?,
+        _ => {}
     }
-    Ok(out)
+    Ok(())
 }
 
-fn expand_line(line: &str, out: &mut String) -> Result<()> {
-    let mut rest = line;
+/// Replace `${VAR}` with the value of environment variable `VAR`.
+fn expand_env(input: &str) -> Result<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
     while let Some(start) = rest.find("${") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
@@ -278,7 +282,7 @@ fn expand_line(line: &str, out: &mut String) -> Result<()> {
         rest = &after[end + 1..];
     }
     out.push_str(rest);
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -372,5 +376,17 @@ escalation:
         .unwrap();
         assert_eq!(cfg.server.webhook_token, "from-env");
         assert!(expand_env("${CMM_DEFINITELY_UNSET_VAR}").is_err());
+    }
+
+    #[test]
+    fn env_values_are_taken_literally() {
+        let nasty = r#"a"b\nc'd # e: f"#;
+        std::env::set_var("CMM_TEST_NASTY", nasty);
+        let cfg = Config::parse(&SAMPLE.replace(
+            "webhook_token: secret",
+            "webhook_token: \"${CMM_TEST_NASTY}\" # ${CMM_UNSET_IN_COMMENT}",
+        ))
+        .unwrap();
+        assert_eq!(cfg.server.webhook_token, nasty);
     }
 }

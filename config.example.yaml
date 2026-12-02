@@ -1,7 +1,7 @@
 # callmemaybe configuration.
-# ${VAR} is replaced with the environment variable VAR before parsing
-# (full-line comments are skipped). Quote substitutions so special
-# characters don't break the YAML.
+# ${VAR} inside a string value is replaced with environment variable VAR.
+# Substitution happens after the YAML is parsed, so values are used
+# literally (quotes, backslashes and # are safe). Comments are ignored.
 
 server:
   listen: 0.0.0.0:8080

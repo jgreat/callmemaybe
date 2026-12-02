@@ -100,7 +100,6 @@ async fn grafana_webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Http
         }
     };
     let now = Utc::now().timestamp();
-    let key = payload.dedup_key();
 
     if !payload.is_firing() && !payload.is_resolved() {
         return Ok((
@@ -112,11 +111,18 @@ async fn grafana_webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Http
         )
             .into_response());
     }
+    let Some(key) = payload.dedup_key() else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            "missing groupKey; expected a Grafana alerting webhook payload",
+        )
+            .into_response());
+    };
 
     if payload.is_firing() {
         let (inc, created) = st
             .db
-            .upsert_firing(&key, &payload.short_title(), &payload.spoken_summary(), now)
+            .upsert_firing(key, &payload.short_title(), &payload.spoken_summary(), now)
             .await?;
         if created {
             info!(incident = %inc.id, title = %inc.title, "incident triggered");
@@ -127,7 +133,7 @@ async fn grafana_webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Http
                 .into_response(),
         )
     } else {
-        let resolved = st.db.resolve_group(&key, now).await?;
+        let resolved = st.db.resolve_group(key, now).await?;
         if let Some(inc) = &resolved {
             info!(incident = %inc.id, title = %inc.title, "incident resolved by Grafana");
         }

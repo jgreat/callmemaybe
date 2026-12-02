@@ -47,21 +47,13 @@ impl WebhookPayload {
     }
 
     /// Key that identifies "the same problem" across repeated notifications.
-    pub fn dedup_key(&self) -> String {
-        if !self.group_key.is_empty() {
-            return self.group_key.clone();
-        }
-        let mut fps: Vec<&str> = self
-            .alerts
-            .iter()
-            .map(|a| a.fingerprint.as_str())
-            .filter(|f| !f.is_empty())
-            .collect();
-        if fps.is_empty() {
-            return format!("title:{}", self.title);
-        }
-        fps.sort_unstable();
-        format!("fingerprints:{}", fps.join(","))
+    /// Key that identifies "the same problem" across repeated notifications:
+    /// Grafana's `groupKey`, which stays the same from firing to resolved and
+    /// as alerts join or leave the group. There is deliberately no fallback
+    /// (title or fingerprint set), since those change over an alert's life
+    /// and would leave incidents that never resolve.
+    pub fn dedup_key(&self) -> Option<&str> {
+        Some(self.group_key.trim()).filter(|k| !k.is_empty())
     }
 
     fn firing(&self) -> impl Iterator<Item = &Alert> {
@@ -153,12 +145,19 @@ mod tests {
     fn parses_grafana_payload() {
         let p: WebhookPayload = serde_json::from_str(FIRING).unwrap();
         assert!(p.is_firing());
-        assert_eq!(p.dedup_key(), "{}:{alertname=\"High_CPU\"}");
+        assert_eq!(p.dedup_key(), Some("{}:{alertname=\"High_CPU\"}"));
         assert_eq!(p.short_title(), "High_CPU");
         assert_eq!(
             p.spoken_summary(),
             "Grafana alert: High CPU. 1 alert firing. CPU above 95% on web-1"
         );
+    }
+
+    #[test]
+    fn no_group_key_means_no_dedup_key() {
+        let mut p: WebhookPayload = serde_json::from_str(FIRING).unwrap();
+        p.group_key = "  ".into();
+        assert_eq!(p.dedup_key(), None);
     }
 
     #[test]

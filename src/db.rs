@@ -87,6 +87,45 @@ pub struct CallAttempt {
     pub created_at: i64,
 }
 
+/// Where an incident is in its escalation chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    pub step_index: i64,
+    pub attempt: i64,
+    pub cycle: i64,
+    /// `None` once escalation is finished.
+    pub next_action_at: Option<i64>,
+}
+
+/// A call attempt to record.
+#[derive(Debug, Clone)]
+pub struct NewCall<'a> {
+    pub incident_id: &'a str,
+    pub person: &'a str,
+    pub phone: &'a str,
+    pub provider_call_id: Option<&'a str>,
+    pub error: Option<&'a str>,
+    pub at: i64,
+}
+
+fn advance_query<'q>(
+    id: &'q str,
+    c: &Cursor,
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+    sqlx::query(
+        r#"
+        UPDATE incidents
+        SET step_index = ?2, attempt = ?3, cycle = ?4, next_action_at = ?5
+        WHERE id = ?1 AND status = 'triggered'
+        "#,
+    )
+    .bind(id)
+    .bind(c.step_index)
+    .bind(c.attempt)
+    .bind(c.cycle)
+    .bind(c.next_action_at)
+}
+
 #[derive(Debug, Clone)]
 pub struct Db {
     pool: SqlitePool,
@@ -247,54 +286,36 @@ impl Db {
     }
 
     /// Persist escalation progress. No-op if the incident was acked/resolved meanwhile.
-    pub async fn advance(
-        &self,
-        id: &str,
-        step_index: i64,
-        attempt: i64,
-        cycle: i64,
-        next_action_at: Option<i64>,
-    ) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE incidents
-            SET step_index = ?2, attempt = ?3, cycle = ?4, next_action_at = ?5
-            WHERE id = ?1 AND status = 'triggered'
-            "#,
-        )
-        .bind(id)
-        .bind(step_index)
-        .bind(attempt)
-        .bind(cycle)
-        .bind(next_action_at)
-        .execute(&self.pool)
-        .await?;
+    pub async fn advance(&self, id: &str, cursor: &Cursor) -> Result<()> {
+        advance_query(id, cursor).execute(&self.pool).await?;
         Ok(())
     }
 
-    pub async fn record_call(
-        &self,
-        incident_id: &str,
-        person: &str,
-        phone: &str,
-        provider_call_id: Option<&str>,
-        error: Option<&str>,
-        now: i64,
-    ) -> Result<()> {
+    /// Record a placed call and advance the incident's cursor in one
+    /// transaction, so a crash or error can't leave the call recorded while
+    /// the incident is still due (which would re-dial the same person).
+    /// The call is always recorded; the cursor only moves if the incident is
+    /// still triggered.
+    pub async fn record_call_and_advance(&self, call: &NewCall<'_>, cursor: &Cursor) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO call_attempts (incident_id, person, phone, provider_call_id, error, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
         )
-        .bind(incident_id)
-        .bind(person)
-        .bind(phone)
-        .bind(provider_call_id)
-        .bind(error)
-        .bind(now)
-        .execute(&self.pool)
+        .bind(call.incident_id)
+        .bind(call.person)
+        .bind(call.phone)
+        .bind(call.provider_call_id)
+        .bind(call.error)
+        .bind(call.at)
+        .execute(&mut *tx)
         .await?;
+        advance_query(call.incident_id, cursor)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -355,6 +376,44 @@ mod tests {
         let (c, created_c) = db.upsert_firing("g1", "t", "s", 400).await.unwrap();
         assert!(created_c);
         assert_ne!(c.id, a.id);
+    }
+
+    #[tokio::test]
+    async fn records_call_and_advances_together() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let (a, _) = db.upsert_firing("g1", "t", "s", 100).await.unwrap();
+        let call = NewCall {
+            incident_id: &a.id,
+            person: "alice",
+            phone: "+15550000001",
+            provider_call_id: Some("CA1"),
+            error: None,
+            at: 110,
+        };
+        let cursor = Cursor {
+            step_index: 0,
+            attempt: 1,
+            cycle: 0,
+            next_action_at: Some(410),
+        };
+        db.record_call_and_advance(&call, &cursor).await.unwrap();
+        let a = db.get(&a.id).await.unwrap().unwrap();
+        assert_eq!((a.attempt, a.next_action_at), (1, Some(410)));
+        assert_eq!(db.calls_for(&a.id).await.unwrap().len(), 1);
+
+        // Acked meanwhile: the call is still recorded, the cursor doesn't move.
+        db.acknowledge(&a.id, "alice", 120).await.unwrap();
+        let later = Cursor {
+            attempt: 2,
+            next_action_at: Some(999),
+            ..cursor
+        };
+        db.record_call_and_advance(&NewCall { at: 130, ..call }, &later)
+            .await
+            .unwrap();
+        let a = db.get(&a.id).await.unwrap().unwrap();
+        assert_eq!((a.attempt, a.next_action_at), (1, None));
+        assert_eq!(db.calls_for(&a.id).await.unwrap().len(), 2);
     }
 
     #[tokio::test]

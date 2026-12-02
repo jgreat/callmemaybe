@@ -17,12 +17,14 @@ use chrono::{DateTime, TimeDelta, Utc};
 use tracing::{error, info, warn};
 
 use crate::{
-    db::{status, Incident},
+    db::{status, Cursor, Incident, NewCall},
     provider::CallRequest,
     state::AppState,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PERSIST_RETRIES: u32 = 3;
+const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Source of the current time; injectable so tests can control it.
 pub trait Clock: Fn() -> DateTime<Utc> + Sync {}
@@ -95,12 +97,20 @@ async fn page(
                 title = %inc.title,
                 "escalation exhausted with no acknowledgement; giving up"
             );
-            state
-                .db
-                .advance(&inc.id, step as i64, attempt as i64, cycle as i64, None)
-                .await?;
-            return Ok(());
+            let done = Cursor {
+                step_index: step as i64,
+                attempt: attempt as i64,
+                cycle: cycle as i64,
+                next_action_at: None,
+            };
+            return state.db.advance(&inc.id, &done).await;
         }
+    }
+
+    // Shutdown may have been requested while we were reloading the incident.
+    if state.is_shutting_down() {
+        info!(incident = %inc.id, "shutdown requested; not starting call");
+        return Ok(());
     }
 
     let person = state.schedule.resolve(&esc.steps[step].target, now);
@@ -132,17 +142,6 @@ async fn page(
             (None, Some(msg))
         }
     };
-    state
-        .db
-        .record_call(
-            &inc.id,
-            &person.name,
-            &person.phone,
-            call_id.as_deref(),
-            err.as_deref(),
-            called_at.timestamp(),
-        )
-        .await?;
 
     attempt += 1;
     if attempt >= esc.steps[step].attempts {
@@ -150,14 +149,33 @@ async fn page(
         attempt = 0;
     }
     let timeout = TimeDelta::from_std(esc.ack_timeout)?;
-    state
-        .db
-        .advance(
-            &inc.id,
-            step as i64,
-            attempt as i64,
-            cycle as i64,
-            Some((called_at + timeout).timestamp()),
-        )
-        .await
+    let call = NewCall {
+        incident_id: &inc.id,
+        person: &person.name,
+        phone: &person.phone,
+        provider_call_id: call_id.as_deref(),
+        error: err.as_deref(),
+        at: called_at.timestamp(),
+    };
+    let cursor = Cursor {
+        step_index: step as i64,
+        attempt: attempt as i64,
+        cycle: cycle as i64,
+        next_action_at: Some((called_at + timeout).timestamp()),
+    };
+
+    // The call has already been placed, so retry saving it rather than
+    // letting the incident stay due (which would dial the person again).
+    let mut tries = 0;
+    loop {
+        match state.db.record_call_and_advance(&call, &cursor).await {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < PERSIST_RETRIES => {
+                tries += 1;
+                warn!(incident = %inc.id, error = format!("{e:#}"), tries, "saving call failed; retrying");
+                tokio::time::sleep(PERSIST_RETRY_DELAY * tries).await;
+            }
+            Err(e) => return Err(e.context("saving call record after retries")),
+        }
+    }
 }
