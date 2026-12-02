@@ -1,0 +1,12 @@
+callmemaybe is deployed with provider "{{ .Values.config.provider.type }}".
+{{- if eq .Values.config.provider.type "log" }}
+WARNING: the log provider places NO real calls. Set config.provider.type=twilio for production.
+{{- end }}
+
+Point a Grafana webhook contact point at:
+  {{ .Values.config.server.public_url }}/webhook/grafana
+with Authorization header scheme "Bearer" and the WEBHOOK_TOKEN secret value.
+
+Test a page end to end:
+  curl -X POST -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+    -d '{"title":"Test page"}' {{ .Values.config.server.public_url }}/api/incidents

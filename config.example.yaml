@@ -1,0 +1,55 @@
+# callmemaybe configuration.
+# ${VAR} is replaced with the environment variable VAR before parsing
+# (full-line comments are skipped). Quote substitutions so special
+# characters don't break the YAML.
+
+server:
+  listen: 0.0.0.0:8080
+  # Public base URL. The voice provider POSTs keypresses back here.
+  public_url: https://callmemaybe.example.com
+  # Grafana webhook contact point: Authorization header, scheme Bearer, this value.
+  webhook_token: "${WEBHOOK_TOKEN}"
+  # Bearer token for /api. Remove to disable the API.
+  api_token: "${API_TOKEN}"
+
+database:
+  path: /data/callmemaybe.db
+
+provider:
+  type: twilio                      # or: log (dry run, no calls are placed)
+  account_sid: "${TWILIO_ACCOUNT_SID}"
+  auth_token: "${TWILIO_AUTH_TOKEN}"
+  from_number: "+15550000000"
+  # voice: Polly.Joanna
+
+people:
+  - name: alice
+    phone: "+15550000001"
+  - name: bob
+    phone: "+15550000002"
+  - name: carol
+    phone: "+15550000003"
+
+rotation:
+  # members[0] starts at this time; each shift lasts shift_length.
+  start: 2026-12-07T09:00:00-06:00
+  shift_length: 7d
+  members: [alice, bob, carol]
+
+# Temporary swaps. When windows overlap, the later entry wins.
+overrides: []
+  # - person: carol
+  #   start: 2026-12-24T00:00:00-06:00
+  #   end: 2026-12-26T00:00:00-06:00
+
+escalation:
+  # How long to wait for "press 1" after each call.
+  ack_timeout: 5m
+  steps:
+    - target: oncall                # whoever is on call now
+      attempts: 2
+    - target: next                  # next person in the rotation
+      attempts: 1
+    # - target: carol               # or a specific person by name
+  # Run the whole chain this many additional times before giving up.
+  repeat: 1

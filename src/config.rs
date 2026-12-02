@@ -1,0 +1,344 @@
+//! Configuration file loading and validation.
+//!
+//! The config is YAML. Any `${VAR}` reference is replaced with the value of
+//! that environment variable before parsing, which is how secrets (Twilio auth
+//! token, webhook token) get in without being written into the file.
+
+use std::{collections::HashSet, time::Duration};
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, FixedOffset};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
+    pub provider: ProviderConfig,
+    pub people: Vec<Person>,
+    pub rotation: RotationConfig,
+    #[serde(default)]
+    pub overrides: Vec<Override>,
+    pub escalation: EscalationConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    /// Externally reachable base URL (e.g. `https://callmemaybe.example.com`).
+    /// The voice provider calls back to this, so it must be public.
+    pub public_url: String,
+    /// Bearer token Grafana must send on the webhook.
+    pub webhook_token: String,
+    /// Bearer token for the `/api` endpoints. If unset, the API is disabled.
+    #[serde(default)]
+    pub api_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseConfig {
+    /// Path to the SQLite file, or `:memory:`.
+    #[serde(default = "default_db_path")]
+    pub path: String,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            path: default_db_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ProviderConfig {
+    /// Place real calls through Twilio Programmable Voice.
+    Twilio {
+        account_sid: String,
+        auth_token: String,
+        /// Twilio number to call from, E.164.
+        from_number: String,
+        /// Optional TwiML `<Say voice=...>`, e.g. `Polly.Joanna`.
+        #[serde(default)]
+        voice: Option<String>,
+        /// Override the API base URL (for tests). Defaults to Twilio's.
+        #[serde(default)]
+        api_base: Option<String>,
+    },
+    /// Do not call anyone; just log what would have been called. For dev/testing.
+    Log,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Person {
+    pub name: String,
+    /// E.164 phone number, e.g. `+15551234567`.
+    pub phone: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotationConfig {
+    /// When the first shift (members[0]) starts. Include an offset.
+    pub start: DateTime<FixedOffset>,
+    /// Shift length, e.g. `7d`, `1week`, `12h`.
+    #[serde(with = "humantime_serde")]
+    pub shift_length: Duration,
+    /// People (by name) in rotation order.
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Override {
+    pub person: String,
+    pub start: DateTime<FixedOffset>,
+    pub end: DateTime<FixedOffset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationConfig {
+    /// How long to wait for an acknowledgement after each call.
+    #[serde(with = "humantime_serde")]
+    pub ack_timeout: Duration,
+    pub steps: Vec<EscalationStep>,
+    /// How many extra times to run the whole chain after the last step.
+    #[serde(default)]
+    pub repeat: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EscalationStep {
+    /// `oncall`, `next` (next person in the rotation), or a person's name.
+    pub target: Target,
+    /// How many times to call this target before moving to the next step.
+    #[serde(default = "one")]
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+pub enum Target {
+    OnCall,
+    Next,
+    Person(String),
+}
+
+impl From<String> for Target {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "oncall" => Target::OnCall,
+            "next" => Target::Next,
+            _ => Target::Person(s),
+        }
+    }
+}
+
+fn default_listen() -> String {
+    "0.0.0.0:8080".into()
+}
+
+fn default_db_path() -> String {
+    "callmemaybe.db".into()
+}
+
+fn one() -> u32 {
+    1
+}
+
+impl Config {
+    pub fn load(path: &str) -> Result<Self> {
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading config file {path}"))?;
+        Self::parse(&raw).with_context(|| format!("loading config file {path}"))
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let expanded = expand_env(raw)?;
+        let mut cfg: Config = serde_yaml::from_str(&expanded).context("parsing YAML")?;
+        cfg.server.public_url = cfg.server.public_url.trim_end_matches('/').to_string();
+        // An empty API token (e.g. unset secret) means "API disabled".
+        cfg.server.api_token = cfg.server.api_token.take().filter(|t| !t.trim().is_empty());
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let url = &self.server.public_url;
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            bail!("server.public_url must start with http:// or https://");
+        }
+        if self.server.webhook_token.trim().is_empty() {
+            bail!("server.webhook_token must not be empty");
+        }
+
+        let mut names = HashSet::new();
+        for p in &self.people {
+            if !names.insert(p.name.as_str()) {
+                bail!("duplicate person name {:?}", p.name);
+            }
+            if p.name == "oncall" || p.name == "next" {
+                bail!("person name {:?} is reserved", p.name);
+            }
+            let digits = p.phone.strip_prefix('+').unwrap_or("");
+            if digits.len() < 8 || !digits.chars().all(|c| c.is_ascii_digit()) {
+                bail!(
+                    "person {:?} phone {:?} must be E.164 (e.g. +15551234567)",
+                    p.name,
+                    p.phone
+                );
+            }
+        }
+        let known = |name: &str, ctx: &str| -> Result<()> {
+            if names.contains(name) {
+                Ok(())
+            } else {
+                bail!("{ctx} references unknown person {name:?}")
+            }
+        };
+
+        if self.rotation.members.is_empty() {
+            bail!("rotation.members must not be empty");
+        }
+        for m in &self.rotation.members {
+            known(m, "rotation.members")?;
+        }
+        if self.rotation.shift_length < Duration::from_secs(60) {
+            bail!("rotation.shift_length must be at least 1m");
+        }
+
+        for (i, o) in self.overrides.iter().enumerate() {
+            known(&o.person, &format!("overrides[{i}]"))?;
+            if o.end <= o.start {
+                bail!("overrides[{i}] end must be after start");
+            }
+        }
+
+        if self.escalation.steps.is_empty() {
+            bail!("escalation.steps must not be empty");
+        }
+        if self.escalation.ack_timeout.is_zero() {
+            bail!("escalation.ack_timeout must be greater than zero");
+        }
+        for (i, s) in self.escalation.steps.iter().enumerate() {
+            if s.attempts == 0 {
+                bail!("escalation.steps[{i}].attempts must be at least 1");
+            }
+            if let Target::Person(name) = &s.target {
+                known(name, &format!("escalation.steps[{i}]"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Replace `${VAR}` with the value of environment variable `VAR`.
+/// Full-line YAML comments are left untouched.
+fn expand_env(input: &str) -> Result<String> {
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        if line.trim_start().starts_with('#') {
+            out.push_str(line);
+        } else {
+            expand_line(line, &mut out)?;
+        }
+    }
+    Ok(out)
+}
+
+fn expand_line(line: &str, out: &mut String) -> Result<()> {
+    let mut rest = line;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after.find('}').context("unterminated ${ in config")?;
+        let name = &after[..end];
+        let value = std::env::var(name)
+            .with_context(|| format!("config references ${{{name}}} but it is not set"))?;
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub const SAMPLE: &str = r#"
+server:
+  public_url: https://pager.example.com/
+  webhook_token: secret
+provider:
+  type: log
+people:
+  - { name: alice, phone: "+15550000001" }
+  - { name: bob, phone: "+15550000002" }
+rotation:
+  start: 2026-01-05T09:00:00-06:00
+  shift_length: 7d
+  members: [alice, bob]
+escalation:
+  ack_timeout: 5m
+  steps:
+    - { target: oncall, attempts: 2 }
+    - { target: next }
+    - { target: alice }
+"#;
+
+    #[test]
+    fn parses_sample() {
+        let cfg = Config::parse(SAMPLE).unwrap();
+        assert_eq!(cfg.server.public_url, "https://pager.example.com");
+        assert_eq!(cfg.escalation.steps[0].target, Target::OnCall);
+        assert_eq!(cfg.escalation.steps[0].attempts, 2);
+        assert_eq!(cfg.escalation.steps[1].target, Target::Next);
+        assert_eq!(
+            cfg.escalation.steps[2].target,
+            Target::Person("alice".into())
+        );
+        assert_eq!(cfg.rotation.shift_length, Duration::from_secs(7 * 86400));
+    }
+
+    #[test]
+    fn example_config_is_valid() {
+        for v in [
+            "WEBHOOK_TOKEN",
+            "API_TOKEN",
+            "TWILIO_ACCOUNT_SID",
+            "TWILIO_AUTH_TOKEN",
+        ] {
+            std::env::set_var(v, "x");
+        }
+        let raw = include_str!("../config.example.yaml");
+        Config::parse(raw).unwrap();
+    }
+
+    #[test]
+    fn rejects_unknown_person() {
+        let bad = SAMPLE.replace("members: [alice, bob]", "members: [alice, carol]");
+        let err = Config::parse(&bad).unwrap_err();
+        assert!(format!("{err:#}").contains("carol"));
+    }
+
+    #[test]
+    fn expands_env() {
+        std::env::set_var("CMM_TEST_TOKEN", "from-env");
+        let cfg = Config::parse(
+            &SAMPLE.replace("webhook_token: secret", "webhook_token: ${CMM_TEST_TOKEN}"),
+        )
+        .unwrap();
+        assert_eq!(cfg.server.webhook_token, "from-env");
+        assert!(expand_env("${CMM_DEFINITELY_UNSET_VAR}").is_err());
+    }
+}

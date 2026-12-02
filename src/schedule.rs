@@ -1,0 +1,195 @@
+//! Works out who is on call at a given moment.
+//!
+//! The rotation cycles through `rotation.members`, one shift of
+//! `shift_length` each, starting at `rotation.start`. Overrides replace the
+//! rotation for their window; when overrides overlap, the later entry in the
+//! config wins.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Serialize;
+
+use crate::config::{Config, Override, Person, RotationConfig, Target};
+
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    people: HashMap<String, Person>,
+    rotation: RotationConfig,
+    overrides: Vec<Override>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OnCall {
+    pub person: Person,
+    /// When this person's current stint ends.
+    pub until: DateTime<Utc>,
+    pub is_override: bool,
+}
+
+impl Schedule {
+    /// Assumes `cfg` has been validated (all referenced people exist).
+    pub fn new(cfg: &Config) -> Self {
+        Self {
+            people: cfg
+                .people
+                .iter()
+                .map(|p| (p.name.clone(), p.clone()))
+                .collect(),
+            rotation: cfg.rotation.clone(),
+            overrides: cfg.overrides.clone(),
+        }
+    }
+
+    fn shift_secs(&self) -> i64 {
+        self.rotation.shift_length.as_secs() as i64
+    }
+
+    /// Index of the rotation shift containing `at` (may be negative before start).
+    fn slot(&self, at: DateTime<Utc>) -> i64 {
+        (at.timestamp() - self.rotation.start.timestamp()).div_euclid(self.shift_secs())
+    }
+
+    fn member(&self, slot: i64) -> &Person {
+        let members = &self.rotation.members;
+        let name = &members[slot.rem_euclid(members.len() as i64) as usize];
+        &self.people[name]
+    }
+
+    fn slot_end(&self, slot: i64) -> DateTime<Utc> {
+        self.rotation.start.with_timezone(&Utc) + TimeDelta::seconds((slot + 1) * self.shift_secs())
+    }
+
+    fn active_override(&self, at: DateTime<Utc>) -> Option<&Override> {
+        self.overrides
+            .iter()
+            .rev()
+            .find(|o| o.start <= at && at < o.end)
+    }
+
+    pub fn oncall_at(&self, at: DateTime<Utc>) -> OnCall {
+        if let Some(o) = self.active_override(at) {
+            return OnCall {
+                person: self.people[&o.person].clone(),
+                until: o.end.with_timezone(&Utc),
+                is_override: true,
+            };
+        }
+        let slot = self.slot(at);
+        OnCall {
+            person: self.member(slot).clone(),
+            until: self.slot_end(slot),
+            is_override: false,
+        }
+    }
+
+    /// The backup: whoever is next in the rotation after the current shift.
+    /// If that happens to be the person currently on call (because of an
+    /// override), skip ahead so the backup is a different person when possible.
+    pub fn next_at(&self, at: DateTime<Utc>) -> &Person {
+        let current = self.oncall_at(at).person;
+        let slot = self.slot(at);
+        let n = self.rotation.members.len() as i64;
+        (1..=n)
+            .map(|i| self.member(slot + i))
+            .find(|p| **p != current)
+            .unwrap_or_else(|| self.member(slot + 1))
+    }
+
+    pub fn resolve(&self, target: &Target, at: DateTime<Utc>) -> Person {
+        match target {
+            Target::OnCall => self.oncall_at(at).person,
+            Target::Next => self.next_at(at).clone(),
+            Target::Person(name) => self.people[name].clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn cfg(overrides: &str) -> Config {
+        Config::parse(&format!(
+            r#"
+server: {{ public_url: "https://x", webhook_token: t }}
+provider: {{ type: log }}
+people:
+  - {{ name: alice, phone: "+15550000001" }}
+  - {{ name: bob, phone: "+15550000002" }}
+  - {{ name: carol, phone: "+15550000003" }}
+rotation:
+  start: 2026-01-05T09:00:00-06:00
+  shift_length: 7d
+  members: [alice, bob, carol]
+{overrides}
+escalation:
+  ack_timeout: 5m
+  steps: [{{ target: oncall }}]
+"#
+        ))
+        .unwrap()
+    }
+
+    fn t(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn rotates_weekly() {
+        let s = Schedule::new(&cfg(""));
+        assert_eq!(
+            s.oncall_at(t("2026-01-05T09:00:00-06:00")).person.name,
+            "alice"
+        );
+        assert_eq!(
+            s.oncall_at(t("2026-01-12T08:59:59-06:00")).person.name,
+            "alice"
+        );
+        assert_eq!(
+            s.oncall_at(t("2026-01-12T09:00:00-06:00")).person.name,
+            "bob"
+        );
+        assert_eq!(
+            s.oncall_at(t("2026-01-19T09:00:00-06:00")).person.name,
+            "carol"
+        );
+        assert_eq!(
+            s.oncall_at(t("2026-01-26T09:00:00-06:00")).person.name,
+            "alice"
+        );
+        assert_eq!(
+            s.oncall_at(t("2026-01-07T00:00:00Z")).until,
+            t("2026-01-12T09:00:00-06:00")
+        );
+    }
+
+    #[test]
+    fn handles_times_before_start() {
+        let s = Schedule::new(&cfg(""));
+        // One shift before start wraps around to the last member.
+        assert_eq!(s.oncall_at(t("2026-01-01T00:00:00Z")).person.name, "carol");
+    }
+
+    #[test]
+    fn next_is_following_member() {
+        let s = Schedule::new(&cfg(""));
+        assert_eq!(s.next_at(t("2026-01-06T00:00:00Z")).name, "bob");
+        assert_eq!(s.next_at(t("2026-01-20T00:00:00Z")).name, "alice");
+    }
+
+    #[test]
+    fn override_takes_precedence() {
+        let s = Schedule::new(&cfg(r#"overrides:
+  - { person: bob, start: 2026-01-06T00:00:00Z, end: 2026-01-07T00:00:00Z }"#));
+        let at = t("2026-01-06T12:00:00Z");
+        let oc = s.oncall_at(at);
+        assert_eq!(oc.person.name, "bob");
+        assert!(oc.is_override);
+        assert_eq!(oc.until, t("2026-01-07T00:00:00Z"));
+        // bob is covering, so the backup skips bob and goes to carol.
+        assert_eq!(s.next_at(at).name, "carol");
+        assert_eq!(s.oncall_at(t("2026-01-07T00:00:00Z")).person.name, "alice");
+    }
+}
