@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 use crate::{config::Config, db::Db, provider::VoiceProvider, schedule::Schedule};
 
@@ -12,6 +12,8 @@ pub struct AppState {
     pub provider: Arc<dyn VoiceProvider>,
     /// Poked when a new incident is created so escalation runs immediately.
     pub wake: Notify,
+    /// Set to `true` to stop the escalation loop from starting new calls.
+    pub shutdown: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -28,6 +30,11 @@ impl AppState {
             db,
             provider,
             wake: Notify::new(),
+            shutdown: watch::Sender::new(false),
         }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 }

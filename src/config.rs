@@ -189,8 +189,7 @@ impl Config {
             if p.name == "oncall" || p.name == "next" {
                 bail!("person name {:?} is reserved", p.name);
             }
-            let digits = p.phone.strip_prefix('+').unwrap_or("");
-            if digits.len() < 8 || !digits.chars().all(|c| c.is_ascii_digit()) {
+            if !is_e164(&p.phone) {
                 bail!(
                     "person {:?} phone {:?} must be E.164 (e.g. +15551234567)",
                     p.name,
@@ -239,6 +238,17 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// E.164: `+`, a non-zero country-code digit, at most 15 digits total.
+/// (The 7-digit minimum is a sanity floor; the shortest real numbers are ~7.)
+fn is_e164(phone: &str) -> bool {
+    let Some(digits) = phone.strip_prefix('+') else {
+        return false;
+    };
+    (7..=15).contains(&digits.len())
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && !digits.starts_with('0')
 }
 
 /// Replace `${VAR}` with the value of environment variable `VAR`.
@@ -322,6 +332,28 @@ escalation:
         }
         Config::parse(include_str!("../config.example.yaml")).unwrap();
         Config::parse(include_str!("../.devcontainer/config.dev.yaml")).unwrap();
+    }
+
+    #[test]
+    fn validates_e164() {
+        for ok in [
+            "+15551234567",
+            "+442071234567",
+            "+6831234",
+            "+123456789012345",
+        ] {
+            assert!(is_e164(ok), "{ok} should be valid");
+        }
+        for bad in [
+            "15551234567",       // no +
+            "+05551234567",      // leading zero
+            "+1234567890123456", // 16 digits
+            "+123456",           // too short
+            "+1 555 123 4567",   // spaces
+            "+1555123456a",
+        ] {
+            assert!(!is_e164(bad), "{bad} should be invalid");
+        }
     }
 
     #[test]

@@ -42,6 +42,10 @@ impl WebhookPayload {
         self.status == "firing"
     }
 
+    pub fn is_resolved(&self) -> bool {
+        self.status == "resolved"
+    }
+
     /// Key that identifies "the same problem" across repeated notifications.
     pub fn dedup_key(&self) -> String {
         if !self.group_key.is_empty() {

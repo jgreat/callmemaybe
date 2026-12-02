@@ -1,6 +1,9 @@
 //! End-to-end: Grafana webhook -> escalation calls -> phone ack -> resolve.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64, Ordering},
+    Arc, Mutex, OnceLock, Weak,
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -22,6 +25,11 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct MockProvider {
     calls: Mutex<Vec<(String, String)>>, // (to, message)
+    state: OnceLock<Weak<AppState>>,
+    /// While a call is "in flight", acknowledge every other open incident.
+    ack_others_during_call: AtomicBool,
+    /// While a call is "in flight", request shutdown.
+    shutdown_during_call: AtomicBool,
 }
 
 #[async_trait]
@@ -35,6 +43,17 @@ impl VoiceProvider for MockProvider {
             .lock()
             .unwrap()
             .push((req.to.to_string(), req.message.to_string()));
+        let st = self.state.get().and_then(Weak::upgrade).unwrap();
+        if self.ack_others_during_call.load(Ordering::SeqCst) {
+            for inc in st.db.list(true, 100).await.unwrap() {
+                if inc.id != req.incident_id {
+                    st.db.acknowledge(&inc.id, "someone", 0).await.unwrap();
+                }
+            }
+        }
+        if self.shutdown_during_call.load(Ordering::SeqCst) {
+            st.shutdown.send_replace(true);
+        }
         Ok("call-1".into())
     }
 
@@ -79,17 +98,26 @@ escalation:
     - { target: carol }
 "#;
 
-fn firing(status: &str) -> String {
+fn alert(status: &str, name: &str) -> String {
     format!(
         r#"{{
           "status": "{status}",
-          "groupKey": "{{}}:{{alertname=\"DiskFull\"}}",
-          "title": "[FIRING:1] DiskFull",
-          "commonLabels": {{ "alertname": "DiskFull" }},
+          "groupKey": "{{}}:{{alertname=\"{name}\"}}",
+          "title": "[FIRING:1] {name}",
+          "commonLabels": {{ "alertname": "{name}" }},
           "commonAnnotations": {{ "summary": "db-1 disk is 99% full" }},
-          "alerts": [{{ "status": "{status}", "labels": {{ "alertname": "DiskFull" }}, "fingerprint": "f1" }}]
+          "alerts": [{{ "status": "{status}", "labels": {{ "alertname": "{name}" }}, "fingerprint": "f-{name}" }}]
         }}"#
     )
+}
+
+fn firing(status: &str) -> String {
+    alert(status, "DiskFull")
+}
+
+/// A clock frozen at `t`.
+fn at(t: DateTime<Utc>) -> impl Fn() -> DateTime<Utc> + Sync {
+    move || t
 }
 
 async fn setup() -> (Arc<AppState>, Arc<MockProvider>) {
@@ -97,6 +125,7 @@ async fn setup() -> (Arc<AppState>, Arc<MockProvider>) {
     let db = Db::connect(":memory:").await.unwrap();
     let provider = Arc::new(MockProvider::default());
     let state = Arc::new(AppState::new(cfg, db, provider.clone()));
+    provider.state.set(Arc::downgrade(&state)).unwrap();
     (state, provider)
 }
 
@@ -180,7 +209,7 @@ async fn escalates_until_acknowledged() {
     assert_eq!(body["incident"], id.as_str());
 
     // First call goes to the on-call (alice) immediately.
-    escalation::tick(&state, t0).await.unwrap();
+    escalation::tick(&state, &at(t0)).await.unwrap();
     assert_eq!(calls(&provider), ["+15550000001"]);
     assert_eq!(
         provider.calls.lock().unwrap()[0].1,
@@ -188,12 +217,12 @@ async fn escalates_until_acknowledged() {
     );
 
     // Nothing more happens before the ack timeout.
-    escalation::tick(&state, mins(4)).await.unwrap();
+    escalation::tick(&state, &at(mins(4))).await.unwrap();
     assert_eq!(calls(&provider).len(), 1);
 
     // Second attempt to alice, then escalate to carol.
-    escalation::tick(&state, mins(5)).await.unwrap();
-    escalation::tick(&state, mins(10)).await.unwrap();
+    escalation::tick(&state, &at(mins(5))).await.unwrap();
+    escalation::tick(&state, &at(mins(10))).await.unwrap();
     assert_eq!(
         calls(&provider),
         ["+15550000001", "+15550000001", "+15550000003"]
@@ -213,7 +242,7 @@ async fn escalates_until_acknowledged() {
     assert_eq!(inc.status, status::ACKNOWLEDGED);
 
     // No more calls after ack.
-    escalation::tick(&state, mins(60)).await.unwrap();
+    escalation::tick(&state, &at(mins(60))).await.unwrap();
     assert_eq!(calls(&provider).len(), 3);
 
     // Grafana resolves.
@@ -255,7 +284,7 @@ async fn gives_up_after_last_step() {
     )
     .await;
     for m in [0, 5, 10, 15, 20, 25] {
-        escalation::tick(&state, t0 + TimeDelta::minutes(m))
+        escalation::tick(&state, &at(t0 + TimeDelta::minutes(m)))
             .await
             .unwrap();
     }
@@ -276,7 +305,7 @@ async fn resolve_stops_paging() {
         firing("firing"),
     )
     .await;
-    escalation::tick(&state, t0).await.unwrap();
+    escalation::tick(&state, &at(t0)).await.unwrap();
     send(
         &state,
         "POST",
@@ -285,7 +314,7 @@ async fn resolve_stops_paging() {
         firing("resolved"),
     )
     .await;
-    escalation::tick(&state, t0 + TimeDelta::minutes(30))
+    escalation::tick(&state, &at(t0 + TimeDelta::minutes(30)))
         .await
         .unwrap();
     assert_eq!(calls(&provider).len(), 1);
@@ -306,4 +335,116 @@ async fn api_oncall_and_auth() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["oncall"]["person"]["name"], "alice");
+}
+
+// --- Review fixes -----------------------------------------------------------
+
+#[tokio::test]
+async fn rejects_unknown_status_without_resolving() {
+    let (state, _) = setup().await;
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap().to_string();
+
+    let (status, _) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firnig"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    assert_eq!(
+        inc.status,
+        status::TRIGGERED,
+        "typo'd status must not resolve the incident"
+    );
+}
+
+#[tokio::test]
+async fn does_not_call_incident_acked_during_batch() {
+    let (state, provider) = setup().await;
+    for name in ["DiskFull", "HighCPU"] {
+        send(
+            &state,
+            "POST",
+            "/webhook/grafana",
+            Some("hook-secret"),
+            alert("firing", name),
+        )
+        .await;
+    }
+    // Both are due; whichever is called first, the other gets acked mid-call.
+    provider
+        .ack_others_during_call
+        .store(true, Ordering::SeqCst);
+    escalation::tick(&state, &at(Utc::now())).await.unwrap();
+    assert_eq!(calls(&provider).len(), 1);
+}
+
+#[tokio::test]
+async fn ack_deadline_is_measured_from_after_the_call() {
+    let (state, _) = setup().await;
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        firing("firing"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap().to_string();
+
+    // Each clock read moves time forward a minute, like a slow provider.
+    let t0 = Utc::now();
+    let reads = AtomicI64::new(0);
+    let clock = || t0 + TimeDelta::minutes(reads.fetch_add(1, Ordering::SeqCst));
+    escalation::tick(&state, &clock).await.unwrap();
+
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    let calls = state.db.calls_for(&id).await.unwrap();
+    assert!(calls[0].created_at > t0.timestamp());
+    assert_eq!(inc.next_action_at, Some(calls[0].created_at + 5 * 60));
+}
+
+#[tokio::test]
+async fn shutdown_finishes_in_flight_call_but_starts_no_more() {
+    let (state, provider) = setup().await;
+    for name in ["DiskFull", "HighCPU"] {
+        send(
+            &state,
+            "POST",
+            "/webhook/grafana",
+            Some("hook-secret"),
+            alert("firing", name),
+        )
+        .await;
+    }
+    provider.shutdown_during_call.store(true, Ordering::SeqCst);
+
+    // run() must return on its own after the in-flight page is persisted.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        escalation::run(state.clone()),
+    )
+    .await
+    .expect("escalation loop should stop after shutdown");
+
+    assert_eq!(calls(&provider).len(), 1, "no new call after shutdown");
+    let open = state.db.list(true, 10).await.unwrap();
+    let called: Vec<_> = open.iter().filter(|i| i.attempt == 1).collect();
+    assert_eq!(
+        called.len(),
+        1,
+        "the in-flight call was recorded and advanced"
+    );
+    assert_eq!(state.db.calls_for(&called[0].id).await.unwrap().len(), 1);
 }

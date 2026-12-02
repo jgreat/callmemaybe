@@ -102,6 +102,17 @@ async fn grafana_webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Http
     let now = Utc::now().timestamp();
     let key = payload.dedup_key();
 
+    if !payload.is_firing() && !payload.is_resolved() {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unsupported status {:?}; expected firing or resolved",
+                payload.status
+            ),
+        )
+            .into_response());
+    }
+
     if payload.is_firing() {
         let (inc, created) = st
             .db
