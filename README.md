@@ -92,10 +92,11 @@ curl localhost:8080/api/incidents -H 'Authorization: Bearer dev-api-token'
 ### Lint checks
 
 [scripts/lint.sh](scripts/lint.sh) runs `cargo sort`, `cargo fmt`,
-`cargo clippy -D warnings`, `helm lint`, hadolint and actionlint: the same
-checks CI runs. The dev container installs every tool it needs. Elsewhere you
-need `cargo`, `helm`, `hadolint` and `actionlint` on your PATH, plus
-`cargo install cargo-sort --locked`.
+`cargo clippy -D warnings`, `helm lint`, hadolint and actionlint. This script
+runs lint checks only, not CI's tests or image build; `cargo sort` is an
+additional local-only check. The dev container installs every tool it needs.
+Elsewhere you need `cargo`, `helm`, `hadolint` and `actionlint` on your PATH,
+plus `cargo install cargo-sort --locked`.
 
 ```sh
 scripts/lint.sh         # check everything
