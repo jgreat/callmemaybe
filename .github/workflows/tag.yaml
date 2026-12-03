@@ -4,40 +4,11 @@ on:
   push:
     branches: [main]
 
-permissions:
-  actions: read
-
 jobs:
   tag:
     name: Bump tag
     runs-on: ubuntu-latest
     steps:
-      - name: Wait for earlier tag runs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          has_earlier_run() {
-            local runs has_earlier
-            runs=$(gh api --paginate --slurp \
-              "repos/${GITHUB_REPOSITORY}/actions/workflows/tag.yaml/runs?branch=main&event=push&status=$1&per_page=100") || {
-              echo "Unable to check earlier tag runs" >&2
-              exit 1
-            }
-            has_earlier=$(jq --argjson current "$GITHUB_RUN_NUMBER" \
-              'any(.[].workflow_runs[]; .run_number < $current)' <<<"$runs") || {
-              echo "Unable to parse tag workflow runs" >&2
-              exit 1
-            }
-            [[ "$has_earlier" == true ]]
-          }
-
-          while has_earlier_run queued ||
-                has_earlier_run in_progress ||
-                has_earlier_run waiting ||
-                has_earlier_run requested ||
-                has_earlier_run pending; do
-            sleep 10
-          done
       - uses: mobilecoinofficial/gh-actions/tag@v0
         with:
           github_token: ${{ secrets.ACTIONS_TOKEN }}
