@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.100-bookworm AS build
+
+FROM rust:1.100-trixie AS build
+
 WORKDIR /src
 
 # Cache dependency builds separately from app code.
@@ -11,7 +13,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
 COPY src ./src
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /src/target/release/callmemaybe /usr/local/bin/callmemaybe
 ENV CALLMEMAYBE_CONFIG=/etc/callmemaybe/config.yaml
 EXPOSE 8080

@@ -111,7 +111,7 @@ pub struct NewCall {
 fn advance_query<'q>(
     id: &'q str,
     c: &Cursor,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
     sqlx::query(
         r#"
         UPDATE incidents
