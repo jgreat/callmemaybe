@@ -1,4 +1,4 @@
 [toolchain]
 # Keep in sync with the builder image in Dockerfile.
-channel = "1.91"
+channel = "1.100"
 components = ["clippy", "rustfmt", "rust-analyzer"]
