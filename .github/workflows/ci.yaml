@@ -24,6 +24,16 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  audit:
+    name: Audit dependencies (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      # Vulnerable, unmaintained, unsound and yanked crates; see deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
+
   lint-helm:
     name: Lint Helm chart
     runs-on: ubuntu-latest
@@ -68,7 +78,7 @@ jobs:
     name: OK
     if: always()
     runs-on: ubuntu-latest
-    needs: [image, rust, lint-helm, lint-actions, lint-docker]
+    needs: [image, rust, audit, lint-helm, lint-actions, lint-docker]
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1

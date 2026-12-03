@@ -92,11 +92,16 @@ curl localhost:8080/api/incidents -H 'Authorization: Bearer dev-api-token'
 ### Lint checks
 
 [scripts/lint.sh](scripts/lint.sh) runs `cargo sort`, `cargo fmt`,
-`cargo clippy -D warnings`, `helm lint`, hadolint and actionlint. This script
-runs lint checks only, not CI's tests or image build; `cargo sort` is an
-additional local-only check. The dev container installs every tool it needs.
-Elsewhere you need `cargo`, `helm`, `hadolint` and `actionlint` on your PATH,
-plus `cargo install cargo-sort --locked`.
+`cargo clippy -D warnings`, `cargo deny check advisories`, `helm lint`, hadolint
+and actionlint. This script runs lint checks only, not CI's tests or image
+build; `cargo sort` is an additional local-only check. The dev container
+installs every tool it needs. Elsewhere you need `cargo`, `cargo-deny`, `helm`,
+`hadolint` and `actionlint` on your PATH, plus `cargo install cargo-sort --locked`.
+
+`cargo deny check advisories` fails on any dependency, direct or transitive,
+with a RustSec advisory: a security vulnerability, or a crate flagged
+unmaintained or unsound. It also fails on yanked crate versions. To accept a
+specific advisory, add it to `ignore` in [deny.toml](deny.toml) with a reason.
 
 ```sh
 scripts/lint.sh         # check everything
@@ -111,6 +116,7 @@ To run it before every commit: `ln -s ../../scripts/lint.sh .git/hooks/pre-commi
 to `main`:
 
 - `cargo fmt --check`, `clippy -D warnings`, and `cargo test`
+- `cargo deny check advisories` (vulnerable, unmaintained, unsound or yanked crates)
 - `helm lint`
 - a Docker build
 
