@@ -504,15 +504,12 @@ async fn webhook_without_group_key_is_rejected() {
 }
 
 async fn set_call_table_broken(state: &AppState, broken: bool) {
-    let (from, to) = if broken {
-        ("call_attempts", "call_attempts_hidden")
+    let sql = if broken {
+        "ALTER TABLE call_attempts RENAME TO call_attempts_hidden"
     } else {
-        ("call_attempts_hidden", "call_attempts")
+        "ALTER TABLE call_attempts_hidden RENAME TO call_attempts"
     };
-    sqlx::query(&format!("ALTER TABLE {from} RENAME TO {to}"))
-        .execute(state.db.pool())
-        .await
-        .unwrap();
+    sqlx::query(sql).execute(state.db.pool()).await.unwrap();
 }
 
 #[tokio::test]
