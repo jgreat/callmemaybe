@@ -165,9 +165,9 @@ impl Config {
     pub fn parse(raw: &str) -> Result<Self> {
         // Parse first, then substitute inside string values, so env values
         // containing quotes, backslashes, `#`, etc. are taken literally.
-        let mut doc: serde_yaml::Value = serde_yaml::from_str(raw).context("parsing YAML")?;
+        let mut doc: yaml_serde::Value = yaml_serde::from_str(raw).context("parsing YAML")?;
         expand_env_in(&mut doc)?;
-        let mut cfg: Config = serde_yaml::from_value(doc).context("reading config")?;
+        let mut cfg: Config = yaml_serde::from_value(doc).context("reading config")?;
         cfg.server.public_url = cfg.server.public_url.trim_end_matches('/').to_string();
         // An empty API token (e.g. unset secret) means "API disabled".
         cfg.server.api_token = cfg.server.api_token.take().filter(|t| !t.trim().is_empty());
@@ -282,8 +282,8 @@ fn is_e164(phone: &str) -> bool {
 }
 
 /// Replace `${VAR}` in every string value (not keys) of a parsed YAML document.
-fn expand_env_in(v: &mut serde_yaml::Value) -> Result<()> {
-    use serde_yaml::Value;
+fn expand_env_in(v: &mut yaml_serde::Value) -> Result<()> {
+    use yaml_serde::Value;
     match v {
         Value::String(s) if s.contains("${") => *s = expand_env(s)?,
         Value::Sequence(items) => items.iter_mut().try_for_each(expand_env_in)?,
