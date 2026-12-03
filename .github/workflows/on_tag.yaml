@@ -25,7 +25,6 @@ jobs:
         with:
           dockerfile: Dockerfile
           images: ghcr.io/${{ github.repository }}
-          flavor: latest=true
           tags: |
             type=sha,format=short
             type=raw,value=${{ github.ref_name }}
