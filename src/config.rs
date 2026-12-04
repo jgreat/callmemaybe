@@ -7,7 +7,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,9 +87,9 @@ pub struct Person {
 #[serde(deny_unknown_fields)]
 pub struct RotationConfig {
     /// When the first shift (members[0]) starts. Include an offset.
-    pub start: DateTime<FixedOffset>,
+    pub start: Timestamp,
     /// Shift length, e.g. `7d`, `1week`, `12h`.
-    #[serde(with = "humantime_serde")]
+    #[serde(deserialize_with = "duration::deserialize")]
     pub shift_length: Duration,
     /// People (by name) in rotation order.
     pub members: Vec<String>,
@@ -99,15 +99,15 @@ pub struct RotationConfig {
 #[serde(deny_unknown_fields)]
 pub struct Override {
     pub person: String,
-    pub start: DateTime<FixedOffset>,
-    pub end: DateTime<FixedOffset>,
+    pub start: Timestamp,
+    pub end: Timestamp,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscalationConfig {
     /// How long to wait for an acknowledgement after each call.
-    #[serde(with = "humantime_serde")]
+    #[serde(deserialize_with = "duration::deserialize")]
     pub ack_timeout: Duration,
     pub steps: Vec<EscalationStep>,
     /// How many extra times to run the whole chain after the last step.
@@ -221,7 +221,7 @@ impl Config {
         if self.rotation.shift_length.subsec_nanos() != 0 {
             bail!("rotation.shift_length must be a whole number of seconds");
         }
-        if self.rotation.start.timestamp_subsec_nanos() != 0 {
+        if self.rotation.start.subsec_nanosecond() != 0 {
             bail!("rotation.start must not have fractional seconds");
         }
 
@@ -310,6 +310,27 @@ fn expand_env(input: &str) -> Result<String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Deserializes a duration such as `7d`, `1week`, `12h` or `5m` (jiff's
+/// friendly format). Days and weeks are taken as 24 hours and 7 days.
+mod duration {
+    use std::time::Duration;
+
+    use jiff::{SignedDuration, Span, SpanRelativeTo};
+    use serde::{de::Error, Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        let span: Span = s
+            .parse()
+            .map_err(|e| D::Error::custom(format!("invalid duration {s:?}: {e}")))?;
+        let signed: SignedDuration = span
+            .to_duration(SpanRelativeTo::days_are_24_hours())
+            .map_err(|e| D::Error::custom(format!("invalid duration {s:?}: {e}")))?;
+        Duration::try_from(signed)
+            .map_err(|e| D::Error::custom(format!("invalid duration {s:?}: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +428,32 @@ escalation:
             let err = format!("{:#}", Config::parse(&bad).unwrap_err());
             assert!(err.contains(what), "{what}: {err}");
         }
+    }
+
+    #[test]
+    fn parses_duration_formats() {
+        for (input, secs) in [
+            ("7d", 7 * 86400),
+            ("1week", 7 * 86400),
+            ("2w", 14 * 86400),
+            ("12h", 12 * 3600),
+            ("1h 30m", 5400),
+            ("90s", 90),
+        ] {
+            let cfg = Config::parse(
+                &SAMPLE.replace("shift_length: 7d", &format!("shift_length: {input}")),
+            )
+            .unwrap_or_else(|e| panic!("{input}: {e:#}"));
+            assert_eq!(
+                cfg.rotation.shift_length,
+                Duration::from_secs(secs),
+                "{input}"
+            );
+        }
+        // Months have no fixed length.
+        let err =
+            Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 1mo")).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid duration"), "{err:#}");
     }
 
     #[test]

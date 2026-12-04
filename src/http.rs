@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
@@ -99,7 +99,7 @@ async fn grafana_webhook(State(st): St, headers: HeaderMap, body: Bytes) -> Http
             return Ok((StatusCode::BAD_REQUEST, format!("invalid payload: {e}")).into_response())
         }
     };
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
 
     if !payload.is_firing() && !payload.is_resolved() {
         return Ok((
@@ -169,7 +169,7 @@ async fn provider_callback(
     if let Some(ack) = &resp.ack {
         match st
             .db
-            .acknowledge(&ack.incident_id, &ack.by, Utc::now().timestamp())
+            .acknowledge(&ack.incident_id, &ack.by, Timestamp::now().as_second())
             .await?
         {
             Some(inc) => info!(incident = %inc.id, by = %ack.by, "incident acknowledged by phone"),
@@ -187,7 +187,7 @@ async fn provider_callback(
 }
 
 async fn get_oncall(State(st): St) -> Response {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let oncall = st.schedule.oncall_at(now);
     let next = st.schedule.next_at(now);
     Json(json!({ "oncall": oncall, "next": next })).into_response()
@@ -231,7 +231,7 @@ async fn create_incident(State(st): St, Json(body): Json<CreateIncident>) -> Htt
     let key = format!("manual:{}", uuid::Uuid::new_v4());
     let (inc, _) = st
         .db
-        .upsert_firing(&key, &body.title, &summary, Utc::now().timestamp())
+        .upsert_firing(&key, &body.title, &summary, Timestamp::now().as_second())
         .await?;
     info!(incident = %inc.id, title = %inc.title, "manual incident triggered");
     st.wake.notify_one();
@@ -252,14 +252,18 @@ async fn ack_incident(
     let by = body
         .and_then(|Json(b)| b.by)
         .unwrap_or_else(|| "api".into());
-    match st.db.acknowledge(&id, &by, Utc::now().timestamp()).await? {
+    match st
+        .db
+        .acknowledge(&id, &by, Timestamp::now().as_second())
+        .await?
+    {
         Some(inc) => Ok(Json(inc).into_response()),
         None => Ok((StatusCode::CONFLICT, "incident not found or not triggered").into_response()),
     }
 }
 
 async fn resolve_incident(State(st): St, Path(id): Path<String>) -> HttpResult {
-    match st.db.resolve(&id, Utc::now().timestamp()).await? {
+    match st.db.resolve(&id, Timestamp::now().as_second()).await? {
         Some(inc) => Ok(Json(inc).into_response()),
         None => Ok((
             StatusCode::CONFLICT,

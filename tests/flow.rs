@@ -18,8 +18,8 @@ use callmemaybe::{
     provider::{Ack, CallRequest, CallbackRequest, CallbackResponse, VoiceProvider},
     state::AppState,
 };
-use chrono::{DateTime, TimeDelta, Utc};
 use http_body_util::BodyExt;
+use jiff::{SignedDuration, Timestamp};
 use tower::ServiceExt;
 
 #[derive(Default)]
@@ -121,7 +121,7 @@ fn firing(status: &str) -> String {
 }
 
 /// A clock frozen at `t`.
-fn at(t: DateTime<Utc>) -> impl Fn() -> DateTime<Utc> + Sync {
+fn at(t: Timestamp) -> impl Fn() -> Timestamp + Sync {
     move || t
 }
 
@@ -195,8 +195,8 @@ async fn escalates_until_acknowledged() {
     )
     .await;
     // Capture after the webhook so the incident is already due at t0.
-    let t0: DateTime<Utc> = Utc::now();
-    let mins = |m| t0 + TimeDelta::minutes(m);
+    let t0: Timestamp = Timestamp::now();
+    let mins = |m| t0 + SignedDuration::from_mins(m);
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["created"], true);
     let id = body["incident"].as_str().unwrap().to_string();
@@ -288,9 +288,9 @@ async fn gives_up_after_last_step() {
     )
     .await;
     // Capture after the webhook so the incident is already due at t0.
-    let t0 = Utc::now();
+    let t0 = Timestamp::now();
     for m in [0, 5, 10, 15, 20, 25] {
-        escalation::tick(&state, &at(t0 + TimeDelta::minutes(m)))
+        escalation::tick(&state, &at(t0 + SignedDuration::from_mins(m)))
             .await
             .unwrap();
     }
@@ -311,7 +311,7 @@ async fn resolve_stops_paging() {
     )
     .await;
     // Capture after the webhook so the incident is already due at t0.
-    let t0 = Utc::now();
+    let t0 = Timestamp::now();
     escalation::tick(&state, &at(t0)).await.unwrap();
     send(
         &state,
@@ -321,7 +321,7 @@ async fn resolve_stops_paging() {
         firing("resolved"),
     )
     .await;
-    escalation::tick(&state, &at(t0 + TimeDelta::minutes(30)))
+    escalation::tick(&state, &at(t0 + SignedDuration::from_mins(30)))
         .await
         .unwrap();
     assert_eq!(calls(&provider).len(), 1);
@@ -393,7 +393,9 @@ async fn does_not_call_incident_acked_during_batch() {
     provider
         .ack_others_during_call
         .store(true, Ordering::SeqCst);
-    escalation::tick(&state, &at(Utc::now())).await.unwrap();
+    escalation::tick(&state, &at(Timestamp::now()))
+        .await
+        .unwrap();
     assert_eq!(calls(&provider).len(), 1);
 }
 
@@ -411,14 +413,14 @@ async fn ack_deadline_is_measured_from_after_the_call() {
     let id = body["incident"].as_str().unwrap().to_string();
 
     // Each clock read moves time forward a minute, like a slow provider.
-    let t0 = Utc::now();
+    let t0 = Timestamp::now();
     let reads = AtomicI64::new(0);
-    let clock = || t0 + TimeDelta::minutes(reads.fetch_add(1, Ordering::SeqCst));
+    let clock = || t0 + SignedDuration::from_mins(reads.fetch_add(1, Ordering::SeqCst));
     escalation::tick(&state, &clock).await.unwrap();
 
     let inc = state.db.get(&id).await.unwrap().unwrap();
     let calls = state.db.calls_for(&id).await.unwrap();
-    assert!(calls[0].created_at > t0.timestamp());
+    assert!(calls[0].created_at > t0.as_second());
     assert_eq!(inc.next_action_at, Some(calls[0].created_at + 5 * 60));
 }
 
@@ -471,7 +473,7 @@ async fn shutdown_during_reload_prevents_call() {
     // tick reads the clock once for the due query, then again per incident
     // (after the early shutdown check). Request shutdown on that second read,
     // i.e. while the incident is being reloaded.
-    let t0 = Utc::now();
+    let t0 = Timestamp::now();
     let reads = AtomicI64::new(0);
     let st = state.clone();
     let clock = move || {
@@ -524,7 +526,7 @@ async fn unsaved_call_is_not_redialed_and_is_saved_later() {
     )
     .await;
     let id = body["incident"].as_str().unwrap().to_string();
-    let t0 = Utc::now();
+    let t0 = Timestamp::now();
 
     // The call goes out, then every save attempt fails.
     provider.break_db_during_call.store(true, Ordering::SeqCst);
@@ -534,7 +536,7 @@ async fn unsaved_call_is_not_redialed_and_is_saved_later() {
     assert!(state.has_pending_save(&id));
 
     // Still due in the DB, but must not be dialed again while unsaved.
-    escalation::tick(&state, &at(t0 + TimeDelta::seconds(30)))
+    escalation::tick(&state, &at(t0 + SignedDuration::from_secs(30)))
         .await
         .unwrap();
     assert_eq!(
@@ -545,7 +547,7 @@ async fn unsaved_call_is_not_redialed_and_is_saved_later() {
 
     // Database recovers: the held record is saved, with the original deadline.
     set_call_table_broken(&state, false).await;
-    escalation::tick(&state, &at(t0 + TimeDelta::seconds(60)))
+    escalation::tick(&state, &at(t0 + SignedDuration::from_secs(60)))
         .await
         .unwrap();
     assert!(!state.has_pending_save(&id));

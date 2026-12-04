@@ -13,7 +13,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -27,8 +27,8 @@ const PERSIST_RETRIES: u32 = 3;
 const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Source of the current time; injectable so tests can control it.
-pub trait Clock: Fn() -> DateTime<Utc> + Sync {}
-impl<F: Fn() -> DateTime<Utc> + Sync> Clock for F {}
+pub trait Clock: Fn() -> Timestamp + Sync {}
+impl<F: Fn() -> Timestamp + Sync> Clock for F {}
 
 /// Run until shutdown is requested. Returns only after any in-flight page
 /// has been persisted.
@@ -38,7 +38,7 @@ pub async fn run(state: Arc<AppState>) {
         if *shutdown.borrow() {
             break;
         }
-        if let Err(e) = tick(&state, &Utc::now).await {
+        if let Err(e) = tick(&state, &Timestamp::now).await {
             error!(error = format!("{e:#}"), "escalation tick failed");
         }
         tokio::select! {
@@ -61,7 +61,7 @@ pub async fn run(state: Arc<AppState>) {
 /// Process every incident that is due.
 pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
     retry_pending_saves(state).await;
-    for due in state.db.due(clock().timestamp()).await? {
+    for due in state.db.due(clock().as_second()).await? {
         if state.is_shutting_down() {
             info!("shutdown requested; not starting new calls");
             break;
@@ -77,7 +77,7 @@ pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
             continue;
         };
         let still_due = inc.status == status::TRIGGERED
-            && inc.next_action_at.is_some_and(|t| t <= now.timestamp());
+            && inc.next_action_at.is_some_and(|t| t <= now.as_second());
         if !still_due {
             continue;
         }
@@ -88,12 +88,7 @@ pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
     Ok(())
 }
 
-async fn page(
-    state: &AppState,
-    inc: &Incident,
-    now: DateTime<Utc>,
-    clock: &impl Clock,
-) -> Result<()> {
+async fn page(state: &AppState, inc: &Incident, now: Timestamp, clock: &impl Clock) -> Result<()> {
     let esc = &state.config.escalation;
     let mut step = inc.step_index as usize;
     let mut attempt = inc.attempt as u32;
@@ -161,20 +156,20 @@ async fn page(
         step += 1;
         attempt = 0;
     }
-    let timeout = TimeDelta::from_std(esc.ack_timeout)?;
+    let timeout = SignedDuration::try_from(esc.ack_timeout)?;
     let call = NewCall {
         incident_id: inc.id.clone(),
         person: person.name.clone(),
         phone: person.phone.clone(),
         provider_call_id: call_id,
         error: err,
-        at: called_at.timestamp(),
+        at: called_at.as_second(),
     };
     let cursor = Cursor {
         step_index: step as i64,
         attempt: attempt as i64,
         cycle: cycle as i64,
-        next_action_at: Some((called_at + timeout).timestamp()),
+        next_action_at: Some(called_at.checked_add(timeout)?.as_second()),
     };
 
     // The call has already been placed, so retry saving it rather than
