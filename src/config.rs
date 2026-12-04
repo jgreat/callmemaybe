@@ -88,7 +88,7 @@ pub struct Person {
 pub struct RotationConfig {
     /// When the first shift (members[0]) starts. Include an offset.
     pub start: Timestamp,
-    /// Shift length, e.g. `7d`, `1week`, `12h`.
+    /// Shift length, e.g. `7d`, `12h`.
     #[serde(deserialize_with = "duration::deserialize")]
     pub shift_length: Duration,
     /// People (by name) in rotation order.
@@ -214,13 +214,10 @@ impl Config {
         for m in &self.rotation.members {
             known(m, "rotation.members")?;
         }
-        // Scheduling math is in whole seconds; reject anything it would truncate.
         if self.rotation.shift_length < Duration::from_secs(60) {
             bail!("rotation.shift_length must be at least 1m");
         }
-        if self.rotation.shift_length.subsec_nanos() != 0 {
-            bail!("rotation.shift_length must be a whole number of seconds");
-        }
+        // Scheduling math is in whole seconds; reject anything it would truncate.
         if self.rotation.start.subsec_nanosecond() != 0 {
             bail!("rotation.start must not have fractional seconds");
         }
@@ -312,24 +309,37 @@ fn expand_env(input: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Deserializes a duration such as `7d`, `1week`, `12h` or `5m` (jiff's
-/// friendly format). Days and weeks are taken as 24 hours and 7 days.
+/// Deserializes a duration written as a whole number followed by one unit:
+/// `s` (seconds), `m` (minutes), `h` (hours) or `d` (days, 24 hours), e.g.
+/// `90s`, `5m`, `12h`, `7d`.
 mod duration {
     use std::time::Duration;
 
-    use jiff::{SignedDuration, Span, SpanRelativeTo};
     use serde::{de::Error, Deserialize, Deserializer};
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
         let s = String::deserialize(d)?;
-        let span: Span = s
-            .parse()
-            .map_err(|e| D::Error::custom(format!("invalid duration {s:?}: {e}")))?;
-        let signed: SignedDuration = span
-            .to_duration(SpanRelativeTo::days_are_24_hours())
-            .map_err(|e| D::Error::custom(format!("invalid duration {s:?}: {e}")))?;
-        Duration::try_from(signed)
-            .map_err(|e| D::Error::custom(format!("invalid duration {s:?}: {e}")))
+        parse(&s).ok_or_else(|| {
+            D::Error::custom(format!(
+                "invalid duration {s:?}: expected a whole number followed by s, m, h or d (e.g. 5m, 7d)"
+            ))
+        })
+    }
+
+    fn parse(s: &str) -> Option<Duration> {
+        let unit = match s.chars().last()? {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return None,
+        };
+        let digits = &s[..s.len() - 1];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u64 = digits.parse().ok()?;
+        Some(Duration::from_secs(n.checked_mul(unit)?))
     }
 }
 
@@ -434,10 +444,8 @@ escalation:
     fn parses_duration_formats() {
         for (input, secs) in [
             ("7d", 7 * 86400),
-            ("1week", 7 * 86400),
-            ("2w", 14 * 86400),
             ("12h", 12 * 3600),
-            ("1h 30m", 5400),
+            ("90m", 5400),
             ("90s", 90),
         ] {
             let cfg = Config::parse(
@@ -450,17 +458,23 @@ escalation:
                 "{input}"
             );
         }
-        // Months have no fixed length.
-        let err =
-            Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 1mo")).unwrap_err();
-        assert!(format!("{err:#}").contains("invalid duration"), "{err:#}");
+        for input in [
+            "1week", "2w", "1mo", "5min", "1h 30m", "1h30m", "60.5s", "1.5h", "-5m", "+5m", "5",
+            "m", "", "5 m", "5M",
+        ] {
+            let err = Config::parse(
+                &SAMPLE.replace("shift_length: 7d", &format!("shift_length: \"{input}\"")),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("invalid duration"),
+                "{input}: {err:#}"
+            );
+        }
     }
 
     #[test]
-    fn rejects_fractional_seconds_in_rotation() {
-        let err =
-            Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 60.5s")).unwrap_err();
-        assert!(format!("{err:#}").contains("whole number of seconds"));
+    fn rejects_fractional_seconds_in_rotation_start() {
         let err = Config::parse(&SAMPLE.replace(
             "start: 2026-01-05T09:00:00-06:00",
             "start: 2026-01-05T09:00:00.5-06:00",
