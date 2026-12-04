@@ -217,6 +217,9 @@ impl Config {
         if self.rotation.shift_length < Duration::from_secs(60) {
             bail!("rotation.shift_length must be at least 1m");
         }
+        if self.rotation.shift_length > MAX_DURATION {
+            bail!("rotation.shift_length must be at most 365d");
+        }
         // Scheduling math is in whole seconds; reject anything it would truncate.
         if self.rotation.start.subsec_nanosecond() != 0 {
             bail!("rotation.start must not have fractional seconds");
@@ -254,6 +257,9 @@ impl Config {
         }
         if self.escalation.ack_timeout.is_zero() {
             bail!("escalation.ack_timeout must be greater than zero");
+        }
+        if self.escalation.ack_timeout > MAX_DURATION {
+            bail!("escalation.ack_timeout must be at most 365d");
         }
         for (i, s) in self.escalation.steps.iter().enumerate() {
             if s.attempts == 0 {
@@ -308,6 +314,10 @@ fn expand_env(input: &str) -> Result<String> {
     out.push_str(rest);
     Ok(out)
 }
+
+/// Upper bound for configured durations, so the scheduling math (seconds
+/// added to timestamps) can't overflow.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 86400);
 
 /// Deserializes a duration written as a whole number followed by one unit:
 /// `s` (seconds), `m` (minutes), `h` (hours) or `d` (days, 24 hours), e.g.
@@ -471,6 +481,29 @@ escalation:
                 "{input}: {err:#}"
             );
         }
+        // ack_timeout uses the same parser.
+        let err =
+            Config::parse(&SAMPLE.replace("ack_timeout: 5m", "ack_timeout: 5min")).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid duration"), "{err:#}");
+    }
+
+    #[test]
+    fn rejects_durations_over_a_year() {
+        for (field, value) in [("shift_length", "366d"), ("ack_timeout", "99999999999d")] {
+            let from = if field == "shift_length" {
+                "shift_length: 7d"
+            } else {
+                "ack_timeout: 5m"
+            };
+            let err =
+                Config::parse(&SAMPLE.replace(from, &format!("{field}: {value}"))).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("at most 365d"),
+                "{field}: {err:#}"
+            );
+        }
+        let cfg = Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 365d")).unwrap();
+        assert_eq!(cfg.rotation.shift_length, MAX_DURATION);
     }
 
     #[test]

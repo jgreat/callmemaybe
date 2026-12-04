@@ -360,6 +360,12 @@ mod ts_opt {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rfc3339_format_is_stable() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(rfc3339(1_767_625_200), "2026-01-05T15:00:00+00:00");
+    }
+
     #[tokio::test]
     async fn dedups_open_incidents_per_group() {
         let db = Db::connect(":memory:").await.unwrap();
