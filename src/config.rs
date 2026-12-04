@@ -7,7 +7,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,9 +87,9 @@ pub struct Person {
 #[serde(deny_unknown_fields)]
 pub struct RotationConfig {
     /// When the first shift (members[0]) starts. Include an offset.
-    pub start: DateTime<FixedOffset>,
-    /// Shift length, e.g. `7d`, `1week`, `12h`.
-    #[serde(with = "humantime_serde")]
+    pub start: Timestamp,
+    /// Shift length, e.g. `7d`, `12h`.
+    #[serde(deserialize_with = "duration::deserialize")]
     pub shift_length: Duration,
     /// People (by name) in rotation order.
     pub members: Vec<String>,
@@ -99,15 +99,15 @@ pub struct RotationConfig {
 #[serde(deny_unknown_fields)]
 pub struct Override {
     pub person: String,
-    pub start: DateTime<FixedOffset>,
-    pub end: DateTime<FixedOffset>,
+    pub start: Timestamp,
+    pub end: Timestamp,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscalationConfig {
     /// How long to wait for an acknowledgement after each call.
-    #[serde(with = "humantime_serde")]
+    #[serde(deserialize_with = "duration::deserialize")]
     pub ack_timeout: Duration,
     pub steps: Vec<EscalationStep>,
     /// How many extra times to run the whole chain after the last step.
@@ -165,9 +165,9 @@ impl Config {
     pub fn parse(raw: &str) -> Result<Self> {
         // Parse first, then substitute inside string values, so env values
         // containing quotes, backslashes, `#`, etc. are taken literally.
-        let mut doc: serde_yaml::Value = serde_yaml::from_str(raw).context("parsing YAML")?;
+        let mut doc: yaml_serde::Value = yaml_serde::from_str(raw).context("parsing YAML")?;
         expand_env_in(&mut doc)?;
-        let mut cfg: Config = serde_yaml::from_value(doc).context("reading config")?;
+        let mut cfg: Config = yaml_serde::from_value(doc).context("reading config")?;
         cfg.server.public_url = cfg.server.public_url.trim_end_matches('/').to_string();
         // An empty API token (e.g. unset secret) means "API disabled".
         cfg.server.api_token = cfg.server.api_token.take().filter(|t| !t.trim().is_empty());
@@ -214,14 +214,14 @@ impl Config {
         for m in &self.rotation.members {
             known(m, "rotation.members")?;
         }
-        // Scheduling math is in whole seconds; reject anything it would truncate.
         if self.rotation.shift_length < Duration::from_secs(60) {
             bail!("rotation.shift_length must be at least 1m");
         }
-        if self.rotation.shift_length.subsec_nanos() != 0 {
-            bail!("rotation.shift_length must be a whole number of seconds");
+        if self.rotation.shift_length > MAX_DURATION {
+            bail!("rotation.shift_length must be at most 365d");
         }
-        if self.rotation.start.timestamp_subsec_nanos() != 0 {
+        // Scheduling math is in whole seconds; reject anything it would truncate.
+        if self.rotation.start.subsec_nanosecond() != 0 {
             bail!("rotation.start must not have fractional seconds");
         }
 
@@ -258,6 +258,9 @@ impl Config {
         if self.escalation.ack_timeout.is_zero() {
             bail!("escalation.ack_timeout must be greater than zero");
         }
+        if self.escalation.ack_timeout > MAX_DURATION {
+            bail!("escalation.ack_timeout must be at most 365d");
+        }
         for (i, s) in self.escalation.steps.iter().enumerate() {
             if s.attempts == 0 {
                 bail!("escalation.steps[{i}].attempts must be at least 1");
@@ -282,8 +285,8 @@ fn is_e164(phone: &str) -> bool {
 }
 
 /// Replace `${VAR}` in every string value (not keys) of a parsed YAML document.
-fn expand_env_in(v: &mut serde_yaml::Value) -> Result<()> {
-    use serde_yaml::Value;
+fn expand_env_in(v: &mut yaml_serde::Value) -> Result<()> {
+    use yaml_serde::Value;
     match v {
         Value::String(s) if s.contains("${") => *s = expand_env(s)?,
         Value::Sequence(items) => items.iter_mut().try_for_each(expand_env_in)?,
@@ -310,6 +313,44 @@ fn expand_env(input: &str) -> Result<String> {
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Upper bound for configured durations, so the scheduling math (seconds
+/// added to timestamps) can't overflow.
+const MAX_DURATION: Duration = Duration::from_secs(365 * 86400);
+
+/// Deserializes a duration written as a whole number followed by one unit:
+/// `s` (seconds), `m` (minutes), `h` (hours) or `d` (days, 24 hours), e.g.
+/// `90s`, `5m`, `12h`, `7d`.
+mod duration {
+    use std::time::Duration;
+
+    use serde::{de::Error, Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        parse(&s).ok_or_else(|| {
+            D::Error::custom(format!(
+                "invalid duration {s:?}: expected a whole number followed by s, m, h or d (e.g. 5m, 7d)"
+            ))
+        })
+    }
+
+    fn parse(s: &str) -> Option<Duration> {
+        let unit = match s.chars().last()? {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return None,
+        };
+        let digits = &s[..s.len() - 1];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u64 = digits.parse().ok()?;
+        Some(Duration::from_secs(n.checked_mul(unit)?))
+    }
 }
 
 #[cfg(test)]
@@ -410,10 +451,63 @@ escalation:
     }
 
     #[test]
-    fn rejects_fractional_seconds_in_rotation() {
+    fn parses_duration_formats() {
+        for (input, secs) in [
+            ("7d", 7 * 86400),
+            ("12h", 12 * 3600),
+            ("90m", 5400),
+            ("90s", 90),
+        ] {
+            let cfg = Config::parse(
+                &SAMPLE.replace("shift_length: 7d", &format!("shift_length: {input}")),
+            )
+            .unwrap_or_else(|e| panic!("{input}: {e:#}"));
+            assert_eq!(
+                cfg.rotation.shift_length,
+                Duration::from_secs(secs),
+                "{input}"
+            );
+        }
+        for input in [
+            "1week", "2w", "1mo", "5min", "1h 30m", "1h30m", "60.5s", "1.5h", "-5m", "+5m", "5",
+            "m", "", "5 m", "5M",
+        ] {
+            let err = Config::parse(
+                &SAMPLE.replace("shift_length: 7d", &format!("shift_length: \"{input}\"")),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("invalid duration"),
+                "{input}: {err:#}"
+            );
+        }
+        // ack_timeout uses the same parser.
         let err =
-            Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 60.5s")).unwrap_err();
-        assert!(format!("{err:#}").contains("whole number of seconds"));
+            Config::parse(&SAMPLE.replace("ack_timeout: 5m", "ack_timeout: 5min")).unwrap_err();
+        assert!(format!("{err:#}").contains("invalid duration"), "{err:#}");
+    }
+
+    #[test]
+    fn rejects_durations_over_a_year() {
+        for (field, value) in [("shift_length", "366d"), ("ack_timeout", "99999999999d")] {
+            let from = if field == "shift_length" {
+                "shift_length: 7d"
+            } else {
+                "ack_timeout: 5m"
+            };
+            let err =
+                Config::parse(&SAMPLE.replace(from, &format!("{field}: {value}"))).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("at most 365d"),
+                "{field}: {err:#}"
+            );
+        }
+        let cfg = Config::parse(&SAMPLE.replace("shift_length: 7d", "shift_length: 365d")).unwrap();
+        assert_eq!(cfg.rotation.shift_length, MAX_DURATION);
+    }
+
+    #[test]
+    fn rejects_fractional_seconds_in_rotation_start() {
         let err = Config::parse(&SAMPLE.replace(
             "start: 2026-01-05T09:00:00-06:00",
             "start: 2026-01-05T09:00:00.5-06:00",

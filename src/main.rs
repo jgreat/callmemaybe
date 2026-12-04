@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use callmemaybe::{config::Config, escalation, http, state::AppState};
-use chrono::Utc;
+use jiff::Timestamp;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
     let listen = config.server.listen.clone();
 
     let state = Arc::new(AppState::from_config(config).await?);
-    let oncall = state.schedule.oncall_at(Utc::now());
+    let oncall = state.schedule.oncall_at(Timestamp::now());
     info!(
         provider = state.provider.name(),
         oncall = %oncall.person.name,

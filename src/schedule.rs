@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use crate::config::{Config, Override, Person, RotationConfig, Target};
@@ -23,7 +23,7 @@ pub struct Schedule {
 pub struct OnCall {
     pub person: Person,
     /// When this person's current stint ends.
-    pub until: DateTime<Utc>,
+    pub until: Timestamp,
     pub is_override: bool,
 }
 
@@ -46,8 +46,8 @@ impl Schedule {
     }
 
     /// Index of the rotation shift containing `at` (may be negative before start).
-    fn slot(&self, at: DateTime<Utc>) -> i64 {
-        (at.timestamp() - self.rotation.start.timestamp()).div_euclid(self.shift_secs())
+    fn slot(&self, at: Timestamp) -> i64 {
+        (at.as_second() - self.rotation.start.as_second()).div_euclid(self.shift_secs())
     }
 
     fn member(&self, slot: i64) -> &Person {
@@ -56,22 +56,22 @@ impl Schedule {
         &self.people[name]
     }
 
-    fn slot_end(&self, slot: i64) -> DateTime<Utc> {
-        self.rotation.start.with_timezone(&Utc) + TimeDelta::seconds((slot + 1) * self.shift_secs())
+    fn slot_end(&self, slot: i64) -> Timestamp {
+        self.rotation.start + SignedDuration::from_secs((slot + 1) * self.shift_secs())
     }
 
-    fn active_override(&self, at: DateTime<Utc>) -> Option<&Override> {
+    fn active_override(&self, at: Timestamp) -> Option<&Override> {
         self.overrides
             .iter()
             .rev()
             .find(|o| o.start <= at && at < o.end)
     }
 
-    pub fn oncall_at(&self, at: DateTime<Utc>) -> OnCall {
+    pub fn oncall_at(&self, at: Timestamp) -> OnCall {
         if let Some(o) = self.active_override(at) {
             return OnCall {
                 person: self.people[&o.person].clone(),
-                until: o.end.with_timezone(&Utc),
+                until: o.end,
                 is_override: true,
             };
         }
@@ -86,7 +86,7 @@ impl Schedule {
     /// The backup: whoever is next in the rotation after the current shift.
     /// If that happens to be the person currently on call (because of an
     /// override), skip ahead so the backup is a different person when possible.
-    pub fn next_at(&self, at: DateTime<Utc>) -> &Person {
+    pub fn next_at(&self, at: Timestamp) -> &Person {
         let current = self.oncall_at(at).person;
         let slot = self.slot(at);
         let n = self.rotation.members.len() as i64;
@@ -96,7 +96,7 @@ impl Schedule {
             .unwrap_or_else(|| self.member(slot + 1))
     }
 
-    pub fn resolve(&self, target: &Target, at: DateTime<Utc>) -> Person {
+    pub fn resolve(&self, target: &Target, at: Timestamp) -> Person {
         match target {
             Target::OnCall => self.oncall_at(at).person,
             Target::Next => self.next_at(at).clone(),
@@ -132,8 +132,8 @@ escalation:
         .unwrap()
     }
 
-    fn t(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn t(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     #[test]

@@ -335,9 +335,10 @@ impl Db {
 }
 
 fn rfc3339(secs: i64) -> String {
-    chrono::DateTime::from_timestamp(secs, 0)
+    jiff::Timestamp::from_second(secs)
         .unwrap_or_default()
-        .to_rfc3339()
+        .display_with_offset(jiff::tz::Offset::UTC)
+        .to_string()
 }
 
 mod ts {
@@ -358,6 +359,12 @@ mod ts_opt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc3339_format_is_stable() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(rfc3339(1_767_625_200), "2026-01-05T15:00:00+00:00");
+    }
 
     #[tokio::test]
     async fn dedups_open_incidents_per_group() {

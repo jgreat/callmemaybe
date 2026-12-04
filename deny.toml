@@ -1,0 +1,14 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# Only the advisories check is run (CI and scripts/lint.sh):
+#   cargo deny check advisories
+
+[advisories]
+# Fail on RustSec vulnerabilities, and on crates flagged unmaintained or
+# unsound, whether they are direct or transitive dependencies.
+unmaintained = "all"
+unsound = "all"
+# Fail on crate versions that have been yanked from crates.io.
+yanked = "deny"
+# To accept a specific advisory, add its ID with a reason, e.g.
+#   { id = "RUSTSEC-0000-0000", reason = "not reachable: we never call X" }
+ignore = []

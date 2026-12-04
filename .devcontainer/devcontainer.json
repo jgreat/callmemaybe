@@ -2,7 +2,10 @@
   "name": "callmemaybe",
   "image": "mcr.microsoft.com/devcontainers/rust:2-trixie",
   "features": {
-    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {},
+    // Moby packages aren't published for Debian trixie; use Docker CE instead.
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {
+      "moby": false
+    },
     "ghcr.io/devcontainers/features/github-cli:1": {},
     "ghcr.io/devcontainers/features/kubectl-helm-minikube:1": {
       "minikube": "none"

@@ -17,12 +17,23 @@ jobs:
     steps:
       - uses: mobilecoinofficial/gh-actions/checkout@v0
       # Reads rust-toolchain.toml; also sets up the cargo cache.
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           rustflags: ""
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  audit:
+    name: Audit dependencies (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: mobilecoinofficial/gh-actions/checkout@v0
+      # Vulnerable, unmaintained, unsound and yanked crates; see deny.toml.
+      # v2.1.5 runs cargo-deny 0.22.2.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
 
   lint-helm:
     name: Lint Helm chart
@@ -68,7 +79,7 @@ jobs:
     name: OK
     if: always()
     runs-on: ubuntu-latest
-    needs: [image, rust, lint-helm, lint-actions, lint-docker]
+    needs: [image, rust, audit, lint-helm, lint-actions, lint-docker]
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1

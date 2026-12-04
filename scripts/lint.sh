@@ -4,7 +4,7 @@
 #   scripts/lint.sh         check only; exit non-zero if anything fails
 #   scripts/lint.sh --fix   let cargo sort and cargo fmt rewrite files first
 #
-# Needs cargo, cargo-sort, helm, hadolint and actionlint on PATH (the
+# Needs cargo, cargo-sort, cargo-deny, helm, hadolint and actionlint on PATH (the
 # devcontainer installs them all; see .devcontainer/install-tools.sh).
 set -uo pipefail
 
@@ -38,6 +38,7 @@ else
   run "cargo fmt" cargo fmt --all --check
 fi
 run "cargo clippy" cargo clippy --all-targets --locked -- -D warnings
+run "cargo deny" cargo deny check advisories
 run "helm lint" helm lint charts/callmemaybe
 
 mapfile -t dockerfiles < <(git ls-files '*Dockerfile*')
