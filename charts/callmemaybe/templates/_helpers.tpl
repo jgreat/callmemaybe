@@ -16,7 +16,7 @@ Label values can't contain "+" (semver build metadata, e.g. 0.0.11+abc123)
 and are limited to 63 characters.
 */}}
 {{- define "callmemaybe.labelValue" -}}
-{{- . | replace "+" "_" | trunc 63 | trimSuffix "-" | trimSuffix "_" | trimSuffix "." -}}
+{{- regexReplaceAll "[-_.]+$" (. | replace "+" "_" | trunc 63) "" -}}
 {{- end -}}
 
 {{- define "callmemaybe.labels" -}}
