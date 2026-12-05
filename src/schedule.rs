@@ -22,7 +22,9 @@ pub struct Schedule {
 #[derive(Debug, Clone, Serialize)]
 pub struct OnCall {
     pub person: Person,
-    /// When this person's current stint ends.
+    /// When the schedule next changes: the end of this shift or override, or
+    /// the start of an override that takes over first. That override may
+    /// name the same person, in which case they stay on call past `until`.
     pub until: Timestamp,
     pub is_override: bool,
 }
@@ -60,25 +62,41 @@ impl Schedule {
         self.rotation.start + SignedDuration::from_secs((slot + 1) * self.shift_secs())
     }
 
-    fn active_override(&self, at: Timestamp) -> Option<&Override> {
+    /// The override in effect at `at`, with its index (later entries win).
+    fn active_override(&self, at: Timestamp) -> Option<(usize, &Override)> {
         self.overrides
             .iter()
+            .enumerate()
             .rev()
-            .find(|o| o.start <= at && at < o.end)
+            .find(|(_, o)| o.start <= at && at < o.end)
+    }
+
+    /// `end`, or the earliest start of one of `overrides` that falls inside
+    /// `(at, end)` if one does: that override takes over before `end`.
+    fn cut_short(overrides: &[Override], at: Timestamp, end: Timestamp) -> Timestamp {
+        overrides
+            .iter()
+            .map(|o| o.start)
+            .filter(|&start| at < start && start < end)
+            .fold(end, Ord::min)
     }
 
     pub fn oncall_at(&self, at: Timestamp) -> OnCall {
-        if let Some(o) = self.active_override(at) {
+        if let Some((i, o)) = self.active_override(at) {
+            // Only later entries win over this override.
+            let until = Self::cut_short(&self.overrides[i + 1..], at, o.end);
             return OnCall {
                 person: self.people[&o.person].clone(),
-                until: o.end,
+                until,
                 is_override: true,
             };
         }
         let slot = self.slot(at);
+        // Any override takes over from the rotation.
+        let until = Self::cut_short(&self.overrides, at, self.slot_end(slot));
         OnCall {
             person: self.member(slot).clone(),
-            until: self.slot_end(slot),
+            until,
             is_override: false,
         }
     }
@@ -191,5 +209,73 @@ escalation:
         // bob is covering, so the backup skips bob and goes to carol.
         assert_eq!(s.next_at(at).name, "carol");
         assert_eq!(s.oncall_at(t("2026-01-07T00:00:00Z")).person.name, "alice");
+    }
+
+    #[test]
+    fn shift_until_stops_at_next_override() {
+        // alice's shift runs 2026-01-05T15:00Z to 2026-01-12T15:00Z.
+        let s = Schedule::new(&cfg(r#"overrides:
+  - { person: carol, start: 2026-01-05T16:00:00Z, end: 2026-01-05T18:00:00Z }
+  - { person: bob, start: 2026-01-08T00:00:00Z, end: 2026-01-09T00:00:00Z }
+  - { person: carol, start: 2026-01-20T00:00:00Z, end: 2026-01-21T00:00:00Z }"#));
+        // The past override and the one after the shift don't count.
+        let oc = s.oncall_at(t("2026-01-06T00:00:00Z"));
+        assert_eq!(oc.person.name, "alice");
+        assert!(!oc.is_override);
+        assert_eq!(oc.until, t("2026-01-08T00:00:00Z"));
+        // After the override, alice runs to the end of her shift.
+        let oc = s.oncall_at(t("2026-01-09T00:00:00Z"));
+        assert_eq!(oc.person.name, "alice");
+        assert_eq!(oc.until, t("2026-01-12T15:00:00Z"));
+    }
+
+    #[test]
+    fn override_until_stops_at_later_winning_override() {
+        let s = Schedule::new(&cfg(r#"overrides:
+  - { person: bob, start: 2026-01-06T00:00:00Z, end: 2026-01-10T00:00:00Z }
+  - { person: carol, start: 2026-01-08T00:00:00Z, end: 2026-01-09T00:00:00Z }"#));
+        let oc = s.oncall_at(t("2026-01-07T00:00:00Z"));
+        assert_eq!(oc.person.name, "bob");
+        assert_eq!(oc.until, t("2026-01-08T00:00:00Z"));
+        let oc = s.oncall_at(t("2026-01-08T12:00:00Z"));
+        assert_eq!(oc.person.name, "carol");
+        assert_eq!(oc.until, t("2026-01-09T00:00:00Z"));
+        let oc = s.oncall_at(t("2026-01-09T00:00:00Z"));
+        assert_eq!(oc.person.name, "bob");
+        assert_eq!(oc.until, t("2026-01-10T00:00:00Z"));
+    }
+
+    #[test]
+    fn earlier_override_does_not_cut_short_a_later_one() {
+        // carol's override is listed first, so bob's wins while both apply.
+        let s = Schedule::new(&cfg(r#"overrides:
+  - { person: carol, start: 2026-01-08T00:00:00Z, end: 2026-01-09T00:00:00Z }
+  - { person: bob, start: 2026-01-06T00:00:00Z, end: 2026-01-10T00:00:00Z }"#));
+        let oc = s.oncall_at(t("2026-01-07T00:00:00Z"));
+        assert_eq!(oc.person.name, "bob");
+        assert_eq!(oc.until, t("2026-01-10T00:00:00Z"));
+        assert_eq!(s.oncall_at(t("2026-01-08T12:00:00Z")).person.name, "bob");
+    }
+
+    #[test]
+    fn until_boundaries() {
+        // alice's shift ends 2026-01-12T15:00Z; bob's override starts exactly then.
+        let s = Schedule::new(&cfg(r#"overrides:
+  - { person: carol, start: 2026-01-06T00:00:00Z, end: 2026-01-10T00:00:00Z }
+  - { person: bob, start: 2026-01-07T00:00:00Z, end: 2026-01-08T00:00:00Z }
+  - { person: bob, start: 2026-01-12T15:00:00Z, end: 2026-01-13T00:00:00Z }"#));
+        // An override starting exactly at `at` is already in effect.
+        let oc = s.oncall_at(t("2026-01-07T00:00:00Z"));
+        assert_eq!(oc.person.name, "bob");
+        assert_eq!(oc.until, t("2026-01-08T00:00:00Z"));
+        // carol's earlier-listed override, active since before `at`, resumes
+        // when bob's ends.
+        let oc = s.oncall_at(t("2026-01-08T00:00:00Z"));
+        assert_eq!(oc.person.name, "carol");
+        assert_eq!(oc.until, t("2026-01-10T00:00:00Z"));
+        // An override starting exactly at the shift end doesn't move `until`.
+        let oc = s.oncall_at(t("2026-01-11T00:00:00Z"));
+        assert_eq!(oc.person.name, "alice");
+        assert_eq!(oc.until, t("2026-01-12T15:00:00Z"));
     }
 }
