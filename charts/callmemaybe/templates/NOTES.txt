@@ -7,6 +7,16 @@ Point a Grafana webhook contact point at:
   {{ .Values.config.server.public_url }}/webhook/grafana
 with Authorization header scheme "Bearer" and the WEBHOOK_TOKEN secret value.
 
+{{- $api := .Values.ingress.api }}
+{{- $apiURL := "http://localhost:8080" }}
+{{- if $api.enabled }}
+{{- $apiURL = printf "%s://%s" (ternary "https" "http" (not (empty $api.tls))) $api.host }}
+{{- else }}
+
+The API has no ingress (ingress.api.enabled=false). Reach it with:
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "callmemaybe.fullname" . }} 8080:{{ .Values.service.port }}
+{{- end }}
+
 Test a page end to end:
   curl -X POST -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
-    -d '{"title":"Test page"}' {{ .Values.config.server.public_url }}/api/incidents
+    -d '{"title":"Test page"}' {{ $apiURL }}/api/incidents

@@ -64,16 +64,29 @@ service:
   type: ClusterIP
   port: 80
 
-# The voice provider must reach /callbacks from the internet, and Grafana
-# must reach /webhook. Don't rewrite paths: Twilio signs the exact URL.
+# Two ingresses, so the internet-facing webhooks and the API can be exposed
+# differently (separate hosts, classes, annotations or TLS).
 ingress:
-  enabled: false
-  className: ""
-  annotations: {}
-  host: callmemaybe.example.com
-  tls: []
-  #  - secretName: callmemaybe-tls
-  #    hosts: [callmemaybe.example.com]
+  # /webhook (Grafana) and /callbacks (the voice provider, which must reach it
+  # from the internet). config.server.public_url must point at this host.
+  # Don't rewrite paths: Twilio signs the exact URL.
+  webhooks:
+    enabled: false
+    className: ""
+    annotations: {}
+    host: callmemaybe.example.com
+    tls: []
+    #  - secretName: callmemaybe-tls
+    #    hosts: [callmemaybe.example.com]
+  # /api (on-call lookup and incident management; needs API_TOKEN).
+  api:
+    enabled: false
+    className: ""
+    annotations: {}
+    host: callmemaybe.example.com
+    tls: []
+    #  - secretName: callmemaybe-tls
+    #    hosts: [callmemaybe.example.com]
 
 resources:
   requests:
