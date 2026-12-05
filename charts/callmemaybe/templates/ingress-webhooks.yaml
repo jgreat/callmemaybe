@@ -1,0 +1,46 @@
+{{- if .Values.ingress.enabled }}
+{{- fail "ingress.enabled/host/className/annotations/tls were replaced: set them under ingress.webhooks (/webhook, /callbacks) and ingress.api (/api)" }}
+{{- end }}
+{{- with .Values.ingress.webhooks }}
+{{- if .enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "callmemaybe.fullname" $ }}-webhooks
+  labels:
+    {{- include "callmemaybe.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: webhooks
+  {{- with .annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          # Grafana alert webhooks.
+          - path: /webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "callmemaybe.fullname" $ }}
+                port:
+                  name: http
+          # Voice provider callbacks (the "press 1 to acknowledge" keypress).
+          - path: /callbacks
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "callmemaybe.fullname" $ }}
+                port:
+                  name: http
+{{- end }}
+{{- end }}

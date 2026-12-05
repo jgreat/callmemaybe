@@ -148,3 +148,14 @@ Put the app config under `config:` in your values file. Secrets go in
 become environment variables for `${VAR}` substitution. The Deployment is pinned
 to one replica with the `Recreate` strategy because SQLite and the escalation
 loop are single-instance.
+
+The chart has two ingresses, each with its own `enabled`, `className`,
+`annotations`, `host` and `tls`:
+
+- `ingress.webhooks` routes `/webhook` (Grafana) and `/callbacks` (the voice
+  provider). It must be reachable from the internet, and
+  `config.server.public_url` must point at its host.
+- `ingress.api` routes `/api`. It can use a different host or ingress class to
+  keep the API internal.
+
+Nothing else, such as `/healthz`, is routed.
