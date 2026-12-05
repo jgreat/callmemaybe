@@ -11,10 +11,18 @@ app.kubernetes.io/name: {{ .Chart.Name }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{/*
+Label values can't contain "+" (semver build metadata, e.g. 0.0.11+abc123)
+and are limited to 63 characters.
+*/}}
+{{- define "callmemaybe.labelValue" -}}
+{{- regexReplaceAll "[-_.]+$" (. | replace "+" "_" | trunc 63) "" -}}
+{{- end -}}
+
 {{- define "callmemaybe.labels" -}}
 {{ include "callmemaybe.selectorLabels" . }}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+helm.sh/chart: {{ include "callmemaybe.labelValue" (printf "%s-%s" .Chart.Name .Chart.Version) }}
+app.kubernetes.io/version: {{ include "callmemaybe.labelValue" .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
