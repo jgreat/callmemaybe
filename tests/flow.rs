@@ -1,7 +1,7 @@
 //! End-to-end: Grafana webhook -> escalation calls -> phone ack -> resolve.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock, Weak,
 };
 
@@ -26,12 +26,18 @@ use tower::ServiceExt;
 struct MockProvider {
     calls: Mutex<Vec<(String, String)>>, // (to, message)
     state: OnceLock<Weak<AppState>>,
-    /// While a call is "in flight", acknowledge every other open incident.
-    ack_others_during_call: AtomicBool,
-    /// While a call is "in flight", request shutdown.
-    shutdown_during_call: AtomicBool,
+    /// During the n-th call (counting from 1), acknowledge every other open
+    /// incident. 0 means never.
+    ack_others_on_call: AtomicUsize,
+    /// During the n-th call (counting from 1), request shutdown. 0 means never.
+    shutdown_on_call: AtomicUsize,
     /// While a call is "in flight", make call_attempts unwritable.
     break_db_during_call: AtomicBool,
+    /// How long each call takes, in milliseconds.
+    call_delay_ms: AtomicU64,
+    /// Calls in progress right now, and the most there have been at once.
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
 }
 
 #[async_trait]
@@ -41,24 +47,33 @@ impl VoiceProvider for MockProvider {
     }
 
     async fn place_call(&self, req: CallRequest<'_>) -> anyhow::Result<String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((req.to.to_string(), req.message.to_string()));
+        let nth = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((req.to.to_string(), req.message.to_string()));
+            calls.len()
+        };
+        let now_in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight
+            .fetch_max(now_in_flight, Ordering::SeqCst);
         let st = self.state.get().and_then(Weak::upgrade).unwrap();
-        if self.ack_others_during_call.load(Ordering::SeqCst) {
+        if self.ack_others_on_call.load(Ordering::SeqCst) == nth {
             for inc in st.db.list(true, 100).await.unwrap() {
                 if inc.id != req.incident_id {
                     st.db.acknowledge(&inc.id, "someone", 0).await.unwrap();
                 }
             }
         }
-        if self.shutdown_during_call.load(Ordering::SeqCst) {
+        if self.shutdown_on_call.load(Ordering::SeqCst) == nth {
             st.shutdown.send_replace(true);
         }
         if self.break_db_during_call.load(Ordering::SeqCst) {
             set_call_table_broken(&st, true).await;
         }
+        let delay = self.call_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
         Ok("call-1".into())
     }
 
@@ -156,6 +171,20 @@ async fn send(
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, json)
+}
+
+/// Fire `n` distinct alerts, creating `n` due incidents.
+async fn fire_alerts(state: &Arc<AppState>, n: usize) {
+    for i in 0..n {
+        send(
+            state,
+            "POST",
+            "/webhook/grafana",
+            Some("hook-secret"),
+            alert("firing", &format!("Alert{i}")),
+        )
+        .await;
+    }
 }
 
 fn calls(p: &MockProvider) -> Vec<String> {
@@ -379,24 +408,53 @@ async fn rejects_unknown_status_without_resolving() {
 #[tokio::test]
 async fn does_not_call_incident_acked_during_batch() {
     let (state, provider) = setup().await;
-    for name in ["DiskFull", "HighCPU"] {
-        send(
-            &state,
-            "POST",
-            "/webhook/grafana",
-            Some("hook-secret"),
-            alert("firing", name),
-        )
-        .await;
-    }
-    // Both are due; whichever is called first, the other gets acked mid-call.
-    provider
-        .ack_others_during_call
-        .store(true, Ordering::SeqCst);
+    let max = escalation::MAX_CONCURRENT_CALLS;
+    // One more than can be paged at once, so the last waits for a slot.
+    fire_alerts(&state, max + 1).await;
+    // Once every slot is busy, ack the rest; calls last long enough that none
+    // finishes first.
+    provider.ack_others_on_call.store(max, Ordering::SeqCst);
+    provider.call_delay_ms.store(100, Ordering::SeqCst);
     escalation::tick(&state, &at(Timestamp::now()))
         .await
         .unwrap();
-    assert_eq!(calls(&provider).len(), 1);
+
+    assert_eq!(calls(&provider).len(), max);
+    // Every placed call was recorded; the waiting incident was acked before
+    // its turn and never called.
+    let mut never_called = Vec::new();
+    let mut recorded = 0;
+    for inc in state.db.list(true, 10).await.unwrap() {
+        match state.db.calls_for(&inc.id).await.unwrap().len() {
+            0 => never_called.push(inc),
+            n => recorded += n,
+        }
+    }
+    assert_eq!(recorded, max);
+    assert_eq!(never_called.len(), 1, "the waiting incident was not called");
+    assert_eq!(never_called[0].status, status::ACKNOWLEDGED);
+}
+
+#[tokio::test]
+async fn slow_provider_does_not_serialize_pages() {
+    let (state, provider) = setup().await;
+    let max = escalation::MAX_CONCURRENT_CALLS;
+    // More incidents than slots, with calls slow enough to overlap.
+    fire_alerts(&state, max + 2).await;
+    provider.call_delay_ms.store(100, Ordering::SeqCst);
+    escalation::tick(&state, &at(Timestamp::now()))
+        .await
+        .unwrap();
+
+    assert_eq!(calls(&provider).len(), max + 2);
+    assert_eq!(
+        provider.peak_in_flight.load(Ordering::SeqCst),
+        max,
+        "calls run in parallel, but no more than the limit at once"
+    );
+    for inc in state.db.list(true, 10).await.unwrap() {
+        assert_eq!(inc.attempt, 1, "every call was recorded");
+    }
 }
 
 #[tokio::test]
@@ -427,19 +485,15 @@ async fn ack_deadline_is_measured_from_after_the_call() {
 #[tokio::test]
 async fn shutdown_finishes_in_flight_call_but_starts_no_more() {
     let (state, provider) = setup().await;
-    for name in ["DiskFull", "HighCPU"] {
-        send(
-            &state,
-            "POST",
-            "/webhook/grafana",
-            Some("hook-secret"),
-            alert("firing", name),
-        )
-        .await;
-    }
-    provider.shutdown_during_call.store(true, Ordering::SeqCst);
+    let max = escalation::MAX_CONCURRENT_CALLS;
+    // One more than can be paged at once, so the last waits for a slot.
+    fire_alerts(&state, max + 1).await;
+    // Request shutdown once every slot is busy; calls last long enough that
+    // none finishes first.
+    provider.shutdown_on_call.store(max, Ordering::SeqCst);
+    provider.call_delay_ms.store(100, Ordering::SeqCst);
 
-    // run() must return on its own after the in-flight page is persisted.
+    // run() must return on its own after the in-flight pages are persisted.
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         escalation::run(state.clone()),
@@ -447,15 +501,19 @@ async fn shutdown_finishes_in_flight_call_but_starts_no_more() {
     .await
     .expect("escalation loop should stop after shutdown");
 
-    assert_eq!(calls(&provider).len(), 1, "no new call after shutdown");
+    assert_eq!(calls(&provider).len(), max, "no new call after shutdown");
     let open = state.db.list(true, 10).await.unwrap();
-    let called: Vec<_> = open.iter().filter(|i| i.attempt == 1).collect();
-    assert_eq!(
-        called.len(),
-        1,
-        "the in-flight call was recorded and advanced"
-    );
-    assert_eq!(state.db.calls_for(&called[0].id).await.unwrap().len(), 1);
+    for inc in &open {
+        let recorded = state.db.calls_for(&inc.id).await.unwrap().len();
+        match inc.attempt {
+            // In flight at shutdown: finished, recorded and advanced.
+            1 => assert_eq!(recorded, 1),
+            // Waiting for a slot at shutdown: never called.
+            0 => assert_eq!(recorded, 0),
+            n => panic!("unexpected attempt {n}"),
+        }
+    }
+    assert_eq!(open.iter().filter(|i| i.attempt == 1).count(), max);
 }
 
 #[tokio::test]

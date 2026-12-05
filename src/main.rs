@@ -49,16 +49,18 @@ async fn main() -> Result<()> {
         })
         .await?;
 
-    // Let an in-flight call finish and be recorded, so a restart doesn't
-    // dial the same person again. Fits within Kubernetes' default 30s grace.
+    // Let in-flight calls finish and be recorded, so a restart doesn't dial
+    // the same people again. Fits within Kubernetes' default 30s grace.
     match tokio::time::timeout(ESCALATION_DRAIN_TIMEOUT, escalation).await {
         Ok(_) => info!("shutdown complete"),
-        Err(_) => warn!("timed out waiting for in-flight page to finish"),
+        Err(_) => warn!("timed out waiting for in-flight pages to finish"),
     }
     Ok(())
 }
 
-/// Longer than the Twilio request timeout (15s) plus DB writes.
+/// Longer than the Twilio request timeout (15s) plus DB writes. In-flight
+/// calls (up to `escalation::MAX_CONCURRENT_CALLS`) run in parallel, so this
+/// doesn't grow with their number.
 const ESCALATION_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 async fn shutdown_signal() {
