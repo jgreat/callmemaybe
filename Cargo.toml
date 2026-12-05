@@ -10,6 +10,7 @@ anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.23.1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 hmac = "0.13.0"
 jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }

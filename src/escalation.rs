@@ -6,13 +6,17 @@
 //! un-acknowledged, we call the target of the current step, advance the cursor,
 //! and set the next deadline `ack_timeout` after the call was placed.
 //!
-//! Shutdown: once [`AppState::shutdown`] is set, no new call is started, but a
-//! call already in flight is finished and persisted before the loop exits, so a
-//! restart doesn't re-dial someone who was just called.
+//! Due incidents are paged concurrently, up to [`MAX_CONCURRENT_CALLS`] at a
+//! time, so a slow or timing-out provider can't hold up every other page.
+//!
+//! Shutdown: once [`AppState::shutdown`] is set, no new call is started, but
+//! calls already in flight are finished and persisted before the loop exits, so
+//! a restart doesn't re-dial someone who was just called.
 
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
+use futures_util::{stream, StreamExt};
 use jiff::{SignedDuration, Timestamp};
 use tracing::{error, info, warn};
 
@@ -23,6 +27,10 @@ use crate::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// How many due incidents are paged at once. Calls to the same on-call person
+/// for different incidents can overlap; they did before too, since the
+/// provider returns as soon as the call is queued, not when it's answered.
+pub const MAX_CONCURRENT_CALLS: usize = 4;
 const PERSIST_RETRIES: u32 = 3;
 const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -30,8 +38,8 @@ const PERSIST_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub trait Clock: Fn() -> Timestamp + Sync {}
 impl<F: Fn() -> Timestamp + Sync> Clock for F {}
 
-/// Run until shutdown is requested. Returns only after any in-flight page
-/// has been persisted.
+/// Run until shutdown is requested. Returns only after any in-flight pages
+/// have been persisted.
 pub async fn run(state: Arc<AppState>) {
     let mut shutdown = state.shutdown.subscribe();
     loop {
@@ -58,34 +66,41 @@ pub async fn run(state: Arc<AppState>) {
     info!("escalation loop stopped");
 }
 
-/// Process every incident that is due.
+/// Process every incident that is due, up to [`MAX_CONCURRENT_CALLS`] at a
+/// time. Returns once all of them are done.
 pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
     retry_pending_saves(state).await;
-    for due in state.db.due(clock().as_second()).await? {
-        if state.is_shutting_down() {
-            info!("shutdown requested; not starting new calls");
-            break;
-        }
-        // A call was already placed for this incident but isn't saved yet.
-        if state.has_pending_save(&due.id) {
-            continue;
-        }
-        // Re-read: it may have been acked/resolved while an earlier call in
-        // this batch was being placed.
-        let now = clock();
-        let Some(inc) = state.db.get(&due.id).await? else {
-            continue;
-        };
-        let still_due = inc.status == status::TRIGGERED
-            && inc.next_action_at.is_some_and(|t| t <= now.as_second());
-        if !still_due {
-            continue;
-        }
-        if let Err(e) = page(state, &inc, now, clock).await {
-            error!(incident = %inc.id, error = format!("{e:#}"), "paging failed");
-        }
-    }
+    let due = state.db.due(clock().as_second()).await?;
+    stream::iter(due)
+        .for_each_concurrent(MAX_CONCURRENT_CALLS, |inc| async move {
+            if let Err(e) = page_if_still_due(state, &inc.id, clock).await {
+                error!(incident = %inc.id, error = format!("{e:#}"), "paging failed");
+            }
+        })
+        .await;
     Ok(())
+}
+
+async fn page_if_still_due(state: &AppState, id: &str, clock: &impl Clock) -> Result<()> {
+    if state.is_shutting_down() {
+        info!(incident = %id, "shutdown requested; not starting call");
+        return Ok(());
+    }
+    // A call was already placed for this incident but isn't saved yet.
+    if state.has_pending_save(id) {
+        return Ok(());
+    }
+    // Re-read: it may have been acked/resolved while waiting for a free slot.
+    let now = clock();
+    let Some(inc) = state.db.get(id).await? else {
+        return Ok(());
+    };
+    let still_due =
+        inc.status == status::TRIGGERED && inc.next_action_at.is_some_and(|t| t <= now.as_second());
+    if !still_due {
+        return Ok(());
+    }
+    page(state, &inc, now, clock).await
 }
 
 async fn page(state: &AppState, inc: &Incident, now: Timestamp, clock: &impl Clock) -> Result<()> {
