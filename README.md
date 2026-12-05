@@ -120,17 +120,19 @@ to `main`:
 - `helm lint`
 - a Docker build
 
-Pushes to `main` publish `ghcr.io/<owner>/callmemaybe:latest` and `:sha-<short>`.
-Tags matching `v*` (for example `v0.2.0`) also publish `:0.2.0` and `:0.2`.
+CI builds the Docker image but doesn't push it; images are published only by
+releases.
 
 ### Releases
 
-1. Once a push to `main` passes CI, the `tag` job bumps the patch version and
-   pushes the new tag, for example `v0.1.3` to `v0.1.4`. To bump further, put
-   `#minor` or `#major` in the merge commit message.
-2. The new tag triggers CI again, which publishes the versioned image.
-3. The new tag also triggers [release.yaml](.github/workflows/release.yaml),
-   which creates a GitHub release with generated notes.
+1. Each push to `main` (a merged pull request) runs [tag.yaml](.github/workflows/tag.yaml),
+   which bumps the patch version and pushes the new tag, for example `v0.1.3` to
+   `v0.1.4`. To bump further, put `#minor` or `#major` in the merge commit
+   message.
+2. The new tag runs [on_tag.yaml](.github/workflows/on_tag.yaml), which publishes:
+   - the image `ghcr.io/jgreat/callmemaybe:<tag>` (and `:sha-<short>`)
+   - the Helm chart `oci://ghcr.io/jgreat/charts/callmemaybe`, version `<tag>`
+   - a GitHub release with generated notes
 
 Tagging needs a repository secret named `ACTIONS_TOKEN`: a fine-grained personal
 access token for this repository with **Contents: read and write**. GitHub does
@@ -138,9 +140,35 @@ not let a tag pushed with the default `GITHUB_TOKEN` trigger other workflows.
 
 ## Deploying (Kubernetes)
 
+Each [release](https://github.com/jgreat/callmemaybe/releases) publishes a
+public container image and Helm chart to GitHub's container registry, both
+tagged with the release version (for example `v0.0.10`):
+
+- Image: `ghcr.io/jgreat/callmemaybe:<version>`
+- Chart: `oci://ghcr.io/jgreat/charts/callmemaybe`
+
 ```sh
-docker build -t ghcr.io/<you>/callmemaybe:0.1.0 .
-helm upgrade --install callmemaybe charts/callmemaybe -f my-values.yaml
+VERSION=v0.0.10  # pick one from the releases page
+CHART=oci://ghcr.io/jgreat/charts/callmemaybe
+
+# Start from the chart's default values.
+helm show values "$CHART" --version "$VERSION" > my-values.yaml
+
+helm upgrade --install callmemaybe "$CHART" --version "$VERSION" \
+  --namespace callmemaybe --create-namespace -f my-values.yaml
+```
+
+Always pass `--version`, including the leading `v`: Helm can't pick the latest
+release on its own because the versions start with `v`. The chart runs the image
+of the same version unless you set `image.tag`.
+
+To deploy the chart from a checkout instead, set the image tag yourself, since
+the chart's version in the repo isn't a published one:
+
+```sh
+helm upgrade --install callmemaybe charts/callmemaybe \
+  --namespace callmemaybe --create-namespace \
+  -f my-values.yaml --set image.tag="$VERSION"
 ```
 
 Put the app config under `config:` in your values file. Secrets go in
