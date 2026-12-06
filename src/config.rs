@@ -310,9 +310,9 @@ fn is_e164(phone: &str) -> bool {
 }
 
 /// `name@domain.tld` with no characters that would change a `mailto:` link
-/// (`?`, `&`, `,`, whitespace, ...). Not a full RFC 5322 check.
+/// (`?`, `&`, `,`, `%` escapes, whitespace, ...). Not a full RFC 5322 check.
 fn is_plain_email(s: &str) -> bool {
-    let ok = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let ok = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
     let Some((local, domain)) = s.split_once('@') else {
         return false;
     };
@@ -579,6 +579,7 @@ escalation:
                 "legal.support_email",
             ),
             ("Example Corp", "a@b@example.com", "legal.support_email"),
+            ("Example Corp", "a%2Bb@example.com", "legal.support_email"),
         ] {
             let e = Config::parse(&with(org, email)).unwrap_err();
             assert!(format!("{e:#}").contains(err), "{org:?} {email:?}: {e:#}");
