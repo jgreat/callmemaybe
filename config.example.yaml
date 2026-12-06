@@ -37,6 +37,7 @@ people:
     phone: "+15550000002"
   - name: carol
     phone: "+15550000003"
+    sms: false                      # never text this person; sms steps call instead
 
 rotation:
   # members[0] starts at this time; each shift lasts shift_length.
@@ -51,10 +52,15 @@ overrides: []
   #   end: 2026-12-26T00:00:00-06:00
 
 escalation:
-  # How long to wait for "press 1" after each call.
+  # How long to wait for an acknowledgement after each page, unless the step
+  # sets its own ack_timeout.
   ack_timeout: 5m
   steps:
+    # - target: oncall              # text first: reply ACK to acknowledge
+    #   via: sms
+    #   ack_timeout: 2m
     - target: oncall                # whoever is on call now
+      via: call                     # call (default) or sms
       attempts: 2
     - target: next                  # next person in the rotation
       attempts: 1

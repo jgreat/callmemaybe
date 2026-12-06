@@ -3,8 +3,9 @@
 //! Each triggered incident carries a cursor (`cycle`, `step_index`,
 //! `attempt`) and a `next_action_at` deadline in the database, so escalation
 //! survives restarts. When the deadline passes and the incident is still
-//! un-acknowledged, we call the target of the current step, advance the cursor,
-//! and set the next deadline `ack_timeout` after the call was placed.
+//! un-acknowledged, we page the target of the current step by call or text,
+//! advance the cursor, and set the next deadline the step's `ack_timeout`
+//! after the page was sent.
 //!
 //! Due incidents are paged concurrently, up to [`MAX_CONCURRENT_CALLS`] at a
 //! time, so a slow or timing-out provider can't hold up every other page.
@@ -21,8 +22,10 @@ use jiff::{SignedDuration, Timestamp};
 use tracing::{error, info, warn};
 
 use crate::{
+    config::Channel,
     db::{status, Cursor, Incident, NewCall},
-    provider::CallRequest,
+    provider::{CallRequest, SmsRequest},
+    sms,
     state::AppState,
 };
 
@@ -83,7 +86,7 @@ pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
 
 async fn page_if_still_due(state: &AppState, id: &str, clock: &impl Clock) -> Result<()> {
     if state.is_shutting_down() {
-        info!(incident = %id, "shutdown requested; not starting call");
+        info!(incident = %id, "shutdown requested; not starting page");
         return Ok(());
     }
     // A call was already placed for this incident but isn't saved yet.
@@ -132,27 +135,55 @@ async fn page(state: &AppState, inc: &Incident, now: Timestamp, clock: &impl Clo
 
     // Shutdown may have been requested while we were reloading the incident.
     if state.is_shutting_down() {
-        info!(incident = %inc.id, "shutdown requested; not starting call");
+        info!(incident = %inc.id, "shutdown requested; not starting page");
         return Ok(());
     }
 
-    let person = state.schedule.resolve(&esc.steps[step].target, now);
+    let this_step = &esc.steps[step];
+    let person = state.schedule.resolve(&this_step.target, now);
+    // Call people who haven't agreed to texts instead of texting them.
+    let channel = match this_step.via {
+        Channel::Sms if !person.sms => {
+            info!(
+                incident = %inc.id,
+                person = %person.name,
+                "person doesn't take texts (sms: false); calling instead"
+            );
+            Channel::Call
+        }
+        via => via,
+    };
     info!(
         incident = %inc.id,
         person = %person.name,
+        via = channel.as_str(),
         step,
         attempt = attempt + 1,
         cycle,
-        "calling"
+        "paging"
     );
-    let result = state
-        .provider
-        .place_call(CallRequest {
-            incident_id: &inc.id,
-            to: &person.phone,
-            message: &inc.summary,
-        })
-        .await;
+    let result = match channel {
+        Channel::Call => {
+            state
+                .provider
+                .place_call(CallRequest {
+                    incident_id: &inc.id,
+                    to: &person.phone,
+                    message: &inc.summary,
+                })
+                .await
+        }
+        Channel::Sms => {
+            state
+                .provider
+                .send_sms(SmsRequest {
+                    incident_id: &inc.id,
+                    to: &person.phone,
+                    body: &sms::message(inc),
+                })
+                .await
+        }
+    };
 
     // The provider request can be slow; time everything after it from now.
     let called_at = clock();
@@ -161,19 +192,21 @@ async fn page(state: &AppState, inc: &Incident, now: Timestamp, clock: &impl Clo
         Err(e) => {
             // Don't stall on a failing call: record it and keep escalating.
             let msg = format!("{e:#}");
-            error!(incident = %inc.id, person = %person.name, error = %msg, "call failed");
+            error!(incident = %inc.id, person = %person.name, via = channel.as_str(), error = %msg, "page failed");
             (None, Some(msg))
         }
     };
 
+    // Wait as long as the step that was just paged asks for.
+    let timeout = SignedDuration::try_from(this_step.ack_timeout(esc))?;
     attempt += 1;
-    if attempt >= esc.steps[step].attempts {
+    if attempt >= this_step.attempts {
         step += 1;
         attempt = 0;
     }
-    let timeout = SignedDuration::try_from(esc.ack_timeout)?;
     let call = NewCall {
         incident_id: inc.id.clone(),
+        channel,
         person: person.name.clone(),
         phone: person.phone.clone(),
         provider_call_id: call_id,
