@@ -257,18 +257,30 @@ async fn ack_incident(
         .acknowledge(&id, &by, Timestamp::now().as_second())
         .await?
     {
-        Some(inc) => Ok(Json(inc).into_response()),
-        None => Ok((StatusCode::CONFLICT, "incident not found or not triggered").into_response()),
+        Some(inc) => {
+            info!(incident = %inc.id, by = ?by, "incident acknowledged by API");
+            Ok(Json(inc).into_response())
+        }
+        None => {
+            info!(incident = ?id, by = ?by, "API ack received for incident that is not triggered");
+            Ok((StatusCode::CONFLICT, "incident not found or not triggered").into_response())
+        }
     }
 }
 
 async fn resolve_incident(State(st): St, Path(id): Path<String>) -> HttpResult {
     match st.db.resolve(&id, Timestamp::now().as_second()).await? {
-        Some(inc) => Ok(Json(inc).into_response()),
-        None => Ok((
-            StatusCode::CONFLICT,
-            "incident not found or already resolved",
-        )
-            .into_response()),
+        Some(inc) => {
+            info!(incident = %inc.id, title = ?inc.title, "incident resolved by API");
+            Ok(Json(inc).into_response())
+        }
+        None => {
+            info!(incident = ?id, "API resolve received for incident that is not open");
+            Ok((
+                StatusCode::CONFLICT,
+                "incident not found or already resolved",
+            )
+                .into_response())
+        }
     }
 }
