@@ -36,6 +36,7 @@ config:
     # account_sid: "${TWILIO_ACCOUNT_SID}"
     # auth_token: "${TWILIO_AUTH_TOKEN}"
     # from_number: "+15550000000"
+    # sms: true    # optional texting; needs carrier registration, see README
   people:
     - name: alice
       phone: "+15550000001"

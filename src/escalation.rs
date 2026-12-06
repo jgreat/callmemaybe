@@ -141,8 +141,17 @@ async fn page(state: &AppState, inc: &Incident, now: Timestamp, clock: &impl Clo
 
     let this_step = &esc.steps[step];
     let person = state.schedule.resolve(&this_step.target, now);
-    // Call people who haven't agreed to texts instead of texting them.
+    // Call instead of texting when texting is off, or for people who
+    // haven't agreed to texts.
     let channel = match this_step.via {
+        Channel::Sms if !state.config.provider.sms_enabled() => {
+            info!(
+                incident = %inc.id,
+                person = %person.name,
+                "texting is off (provider.sms: false); calling instead"
+            );
+            Channel::Call
+        }
         Channel::Sms if !person.sms => {
             info!(
                 incident = %inc.id,

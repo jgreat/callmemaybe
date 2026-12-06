@@ -69,7 +69,7 @@ impl Default for DatabaseConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ProviderConfig {
     /// Place real calls through Twilio Programmable Voice.
     Twilio {
@@ -83,9 +83,26 @@ pub enum ProviderConfig {
         /// Override the API base URL (for tests). Defaults to Twilio's.
         #[serde(default)]
         api_base: Option<String>,
+        /// Send texts for `via: sms` steps. Off by default: US texting needs
+        /// A2P 10DLC or toll-free registration. While off, those steps call.
+        #[serde(default)]
+        sms: bool,
     },
     /// Do not call anyone; just log what would have been called. For dev/testing.
-    Log,
+    Log {
+        /// Log texts for `via: sms` steps instead of calls. Off by default.
+        #[serde(default)]
+        sms: bool,
+    },
+}
+
+impl ProviderConfig {
+    /// Whether `via: sms` steps text. If not, they call instead.
+    pub fn sms_enabled(&self) -> bool {
+        match self {
+            ProviderConfig::Twilio { sms, .. } | ProviderConfig::Log { sms } => *sms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -651,6 +668,38 @@ escalation:
             let e = Config::parse(&with(org, email)).unwrap_err();
             assert!(format!("{e:#}").contains(err), "{org:?} {email:?}: {e:#}");
         }
+    }
+
+    #[test]
+    fn rejects_unknown_provider_fields() {
+        for typo in ["smss: true", "voise: Polly.Joanna"] {
+            let bad = SAMPLE.replace(
+                "provider:\n  type: log",
+                &format!("provider:\n  type: log\n  {typo}"),
+            );
+            let err = format!("{:#}", Config::parse(&bad).unwrap_err());
+            assert!(err.contains("unknown field"), "{typo}: {err}");
+        }
+    }
+
+    #[test]
+    fn texting_is_off_unless_provider_sms_is_set() {
+        assert!(!Config::parse(SAMPLE).unwrap().provider.sms_enabled());
+        let on = SAMPLE.replace(
+            "provider:\n  type: log",
+            "provider:\n  type: log\n  sms: true",
+        );
+        assert!(Config::parse(&on).unwrap().provider.sms_enabled());
+        let twilio = SAMPLE.replace(
+            "provider:\n  type: log",
+            "provider:\n  type: twilio\n  account_sid: AC1\n  auth_token: tok\n  from_number: \"+15550000000\"",
+        );
+        assert!(!Config::parse(&twilio).unwrap().provider.sms_enabled());
+        let twilio_on = twilio.replace(
+            "from_number: \"+15550000000\"",
+            "from_number: \"+15550000000\"\n  sms: true",
+        );
+        assert!(Config::parse(&twilio_on).unwrap().provider.sms_enabled());
     }
 
     #[test]

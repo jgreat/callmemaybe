@@ -131,7 +131,7 @@ server:
   webhook_token: hook-secret
   api_token: api-secret
 database: { path: ":memory:" }
-provider: { type: log }
+provider: { type: log, sms: true }
 people:
   - { name: alice, phone: "+15550000001" }
   - { name: bob, phone: "+15550000002" }
@@ -889,4 +889,42 @@ async fn sms_step_calls_people_who_dont_take_texts() {
     assert_eq!(texts(&provider).len(), 1);
     assert_eq!(texts(&provider)[0].0, ALICE);
     assert_eq!(calls(&provider), ["+15550000003"]);
+}
+
+#[tokio::test]
+async fn texting_off_calls_instead_and_ignores_replies() {
+    let cfg = CONFIG
+        .replace(
+            "provider: { type: log, sms: true }",
+            "provider: { type: log }",
+        )
+        .replace(
+            "    - { target: oncall, attempts: 2 }\n    - { target: carol }",
+            "    - { target: oncall, via: sms }\n    - { target: carol }",
+        );
+    let (state, provider) = setup_with(&cfg).await;
+    fire_alerts(&state, 1).await;
+
+    escalation::tick(&state, &at(Timestamp::now()))
+        .await
+        .unwrap();
+    assert!(texts(&provider).is_empty());
+    assert_eq!(calls(&provider), [ALICE]);
+
+    // A reply that reaches the webhook anyway is rejected and acks nothing.
+    let form = serde_urlencoded::to_string([("From", ALICE), ("Body", "ACK")]).unwrap();
+    let resp = router(state.clone())
+        .oneshot(
+            Request::post("/callbacks/mock/sms")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        state.db.list(true, 10).await.unwrap()[0].status,
+        status::TRIGGERED
+    );
 }

@@ -118,6 +118,8 @@ pub fn build(cfg: &Config) -> Result<Arc<dyn Provider>> {
             from_number,
             voice,
             api_base,
+            // Checked in escalation and the callback handler.
+            sms: _,
         } => Arc::new(twilio::Twilio::new(twilio::TwilioSettings {
             account_sid: account_sid.clone(),
             auth_token: auth_token.clone(),
@@ -128,6 +130,6 @@ pub fn build(cfg: &Config) -> Result<Arc<dyn Provider>> {
                 .unwrap_or_else(|| twilio::DEFAULT_API_BASE.into()),
             public_url: cfg.server.public_url.clone(),
         })?),
-        ProviderConfig::Log => Arc::new(log::LogProvider),
+        ProviderConfig::Log { .. } => Arc::new(log::LogProvider),
     })
 }
