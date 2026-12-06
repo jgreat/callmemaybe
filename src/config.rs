@@ -312,18 +312,22 @@ fn is_e164(phone: &str) -> bool {
 /// `name@domain.tld` with no characters that would change a `mailto:` link
 /// (`?`, `&`, `,`, `%` escapes, whitespace, ...). Not a full RFC 5322 check.
 fn is_plain_email(s: &str) -> bool {
-    let ok = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
     let Some((local, domain)) = s.split_once('@') else {
         return false;
     };
-    !local.is_empty()
-        && local.chars().all(ok)
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && domain
+    let local_ok = !local.is_empty()
+        && local
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+    // At least two labels, each non-empty, alphanumeric or `-`, and not
+    // starting or ending with `-`.
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    local_ok && domain.contains('.') && domain.split('.').all(label_ok)
 }
 
 /// Replace `${VAR}` in every string value (not keys) of a parsed YAML document.
@@ -563,6 +567,12 @@ escalation:
         let with = |org: &str, email: &str| {
             format!("{SAMPLE}legal: {{ organization: \"{org}\", support_email: \"{email}\" }}\n")
         };
+        for ok in [
+            "oncall@example.com",
+            "on-call+pager@mail.example-corp.co.uk",
+        ] {
+            Config::parse(&with("Example Corp", ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
         let cfg = Config::parse(&with("Example Corp", "oncall@example.com")).unwrap();
         assert_eq!(cfg.legal.unwrap().organization, "Example Corp");
         assert!(Config::parse(SAMPLE).unwrap().legal.is_none());
@@ -580,6 +590,10 @@ escalation:
             ),
             ("Example Corp", "a@b@example.com", "legal.support_email"),
             ("Example Corp", "a%2Bb@example.com", "legal.support_email"),
+            ("Example Corp", "a@example..com", "legal.support_email"),
+            ("Example Corp", "a@-.com", "legal.support_email"),
+            ("Example Corp", "a@example-.com", "legal.support_email"),
+            ("Example Corp", "a@.example.com", "legal.support_email"),
         ] {
             let e = Config::parse(&with(org, email)).unwrap_err();
             assert!(format!("{e:#}").contains(err), "{org:?} {email:?}: {e:#}");
