@@ -3,9 +3,9 @@
 On call clone app - call me when we see an alert come in.
 
 A small, single-binary pager. Grafana sends alerts to it as webhooks, and it
-calls or texts whoever is on call. The person acknowledges by pressing 1 on the
-call or replying to the text; if nobody acknowledges, it pages again and
-escalates through a configured chain.
+calls whoever is on call. The callee presses 1 to acknowledge; if nobody
+acknowledges, it calls again and escalates through a configured chain. Paging
+by text message is optional (see [Texting](#texting-optional)).
 
 ```
 Grafana ──webhook──▶ callmemaybe ──REST──▶ Twilio ──☎ / SMS──▶ on-call engineer
@@ -23,19 +23,10 @@ Grafana ──webhook──▶ callmemaybe ──REST──▶ Twilio ──☎ 
   `shift_length`, starting at `rotation.start`. `overrides` replace the rotation
   for a time window.
 - **Escalation.** Each step pages a target (`oncall`, `next` (the next person in
-  rotation), or a person's name) `attempts` times, by phone call or by text
-  (`via: call` or `via: sms`), waiting `ack_timeout` after each page. A step can
-  set its own `ack_timeout`. After the last step, the whole chain runs again
-  `repeat` more times, then paging stops. A call can be acknowledged by text and
-  a text by call: both acknowledge the same incident.
-- **Text replies.** A text reads like `[callmemaybe #42] DiskFull ... Reply ACK
-  to acknowledge.` Replying `ACK` (any case) acknowledges every unacknowledged
-  incident that has been paged to you, by call or text, so one reply covers
-  several alerts firing at once. `ACK 42` acknowledges only #42, for example to
-  take over a teammate's incident. Only numbers listed under `people` can
-  acknowledge by text. Set `sms: false` on a person who hasn't agreed to texts
-  (or replied STOP): `via: sms` steps call them instead, still waiting that
-  step's `ack_timeout`.
+  rotation), or a person's name) `attempts` times, by phone call (`via: call`,
+  the default) or, if [texting](#texting-optional) is on, by text (`via: sms`).
+  It waits `ack_timeout` after each page; a step can set its own. After the
+  last step, the whole chain runs again `repeat` more times, then paging stops.
 - **Durability.** Incidents and escalation progress are stored in SQLite, so a
   restart picks up where it left off.
 - **Providers.** Calls and texts go through the `Provider` trait
@@ -63,39 +54,22 @@ group-by setting controls what counts as one incident.
 
 In the [Twilio console](https://console.twilio.com):
 
-1. **Buy a phone number** with Voice capability, plus SMS if any escalation step
-   uses `via: sms` (Phone Numbers → Buy a number). Put it in
-   `provider.from_number` in E.164 format (`+15551234567`). Calls and texts both
-   come from this number. Leave the number's "A call comes in" setting alone:
-   callmemaybe only places outgoing calls.
+1. **Buy a phone number** with Voice capability (Phone Numbers → Buy a number).
+   Put it in `provider.from_number` in E.164 format (`+15551234567`). Leave the
+   number's "A call comes in" setting alone: callmemaybe only places outgoing
+   calls.
 2. **Copy the Account SID and Auth Token** from the console's home page into
    `provider.account_sid` and `provider.auth_token`. Use the main Auth Token,
    not an API key: it also checks the signature on Twilio's callbacks.
 3. **Allow calls to your on-call numbers' countries** under Voice → Settings →
-   Geo permissions, and for texts under Messaging → Settings → Geo permissions.
-4. **On a trial account**, Twilio only calls and texts numbers listed under
-   Phone Numbers → Verified Caller IDs, plays a trial message that asks the
-   callee to press a key before the alert is read, and prefixes texts with a
-   trial notice. Upgrade the account to remove these.
+   Geo permissions.
+4. **On a trial account**, Twilio only calls numbers listed under Phone Numbers
+   → Verified Caller IDs, and plays a trial message that asks the callee to
+   press a key before the alert is read. Upgrade the account to remove both.
 
-If you page by text (`via: sms`), also:
-
-5. **Set the number's messaging webhook.** On the number's configuration page,
-   under Messaging, set "A message comes in" to Webhook,
-   `<public_url>/callbacks/twilio/sms`, HTTP POST. Replies to texts arrive
-   there. Without it, texts are still sent but replies can't acknowledge
-   anything.
-6. **Register for US texting.** Texts to US phones need A2P 10DLC registration
-   for a 10-digit number (Messaging → Regulatory Compliance), or toll-free
-   verification for a toll-free number. Unregistered texts are blocked. This
-   applies to internal alerts too, not only marketing. Both forms ask for
-   links to SMS terms and a privacy policy, and how people opt in; callmemaybe
-   can serve all three (see [SMS terms, privacy policy and consent
-   form](#sms-terms-privacy-policy-and-consent-form)).
-
-Calls need no webhook in Twilio: each call carries its own callback,
+You don't set a callback URL in Twilio for calls. Each call carries its own,
 `<public_url>/callbacks/twilio/gather/<incident id>`, which Twilio POSTs the
-keypress to. For calls and text replies to work:
+keypress to. For that to work:
 
 - `server.public_url` must be reachable from the internet, with the exact scheme
   and host Twilio will call.
@@ -103,24 +77,79 @@ keypress to. For calls and text replies to work:
   path. Twilio signs the full URL, and callmemaybe checks the signature
   against `public_url` plus the request path. Rewriting the Host header is fine.
 
-People acknowledge texts by replying `ACK`, or `ACK <number>` (see [How it
-works](#how-it-works)). Twilio handles STOP, START and HELP itself; someone who
-replies STOP gets no more texts from the number until they reply START. Set
-`sms: false` on that person so `via: sms` steps call them instead.
+To test, page yourself with `POST /api/incidents` (see [API](#api)) and press 1.
+If the log shows `rejected Twilio callback with invalid signature`, compare the
+URL in that warning with the request URL in Twilio's logs (Monitor → Logs →
+Calls). If Twilio can't reach the callback, its log shows error 11200.
 
-To test, page yourself with `POST /api/incidents` (see [API](#api)) and press 1,
-or reply `ACK` to the text. If the log shows `rejected Twilio callback with
-invalid signature`, compare the URL in that warning with the request URL in
-Twilio's logs (Monitor → Logs → Calls, or Messaging). If Twilio can't reach the
-callback, its log shows error 11200.
+### Texting (optional)
 
-### SMS terms, privacy policy and consent form
+callmemaybe can also page by text message, and people acknowledge by replying.
+It's off by default because texting US phones needs carrier registration (see
+below), which asks for a registered business. Calls work without any of this.
+
+While texting is off, `via: sms` steps call instead, so you can write the
+escalation you want now and switch texting on once registration is approved.
+Replies that reach the messaging webhook are rejected (404) and acknowledge
+nothing.
+
+**How it works.** A text reads like `[callmemaybe #42] DiskFull ... Reply ACK
+to acknowledge.` Each incident has a short number (#1, #2, ...). Replying `ACK`
+(any case) acknowledges every unacknowledged incident that has been paged to
+you, by call or text, so one reply covers several alerts firing at once.
+`ACK 42` acknowledges only #42, for example to take over a teammate's incident.
+Only numbers listed under `people` can acknowledge by text. A call can be
+acknowledged by text and a text by call.
+
+**To turn it on:**
+
+1. **Give the Twilio number SMS capability** (most local and toll-free numbers
+   have it) and allow your on-call numbers' countries under Messaging →
+   Settings → Geo permissions. Texts come from the same `from_number` as calls.
+2. **Set the number's messaging webhook.** On the number's configuration page,
+   under Messaging, set "A message comes in" to Webhook,
+   `<public_url>/callbacks/twilio/sms`, HTTP POST. Replies arrive there.
+3. **Register for US texting.** Texts to US phones need A2P 10DLC registration
+   for a 10-digit number (Messaging → Regulatory Compliance), or toll-free
+   verification for a toll-free number. Unregistered texts are blocked. This
+   applies to internal alerts too, not only marketing. Both forms ask for
+   links to SMS terms and a privacy policy, and how people opt in; callmemaybe
+   can serve all three (see below).
+4. **Switch it on and use it:**
+
+   ```yaml
+   provider:
+     type: twilio
+     # ...
+     sms: true
+   people:
+     - { name: carol, phone: "+15550000003", sms: false }  # never texted
+   escalation:
+     steps:
+       - target: oncall
+         via: sms
+         ack_timeout: 2m
+       - target: oncall
+         attempts: 2
+   ```
+
+On a trial account, Twilio only texts verified numbers and prefixes texts with
+a trial notice.
+
+Twilio handles STOP, START and HELP itself; someone who replies STOP gets no
+more texts from the number until they reply START. Set `sms: false` on a person
+who replied STOP or hasn't agreed to texts: `via: sms` steps call them instead,
+still waiting that step's `ack_timeout`.
+
+To test, page yourself with `POST /api/incidents` and reply `ACK`. Rejected
+replies show in Twilio's logs under Monitor → Logs → Messaging.
+
+#### SMS terms, privacy policy and consent form
 
 Registering to send texts to US phones (A2P 10DLC, or toll-free verification)
 requires public links to SMS terms and a privacy policy, and a description of
-how people opt in. This applies to internal alerts too, not only marketing.
-callmemaybe serves simple versions of all three when `legal` is set in the
-config:
+how people opt in. callmemaybe serves simple versions of all three when
+`legal` is set in the config:
 
 ```yaml
 legal:

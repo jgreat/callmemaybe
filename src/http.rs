@@ -205,6 +205,11 @@ async fn provider_callback(
                 info!(incident = %ack.incident_id, "ack received for incident that is not triggered")
             }
         },
+        // Texting is off: don't act on replies, so a stray messaging webhook
+        // can't acknowledge anything.
+        Some(CallbackEvent::Sms(_)) if !st.config.provider.sms_enabled() => {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
         Some(CallbackEvent::Sms(reply)) => {
             let answer = sms::handle_reply(&st, &reply, Timestamp::now().as_second()).await?;
             resp = st.provider.sms_response(answer.as_deref());

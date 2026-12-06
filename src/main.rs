@@ -1,7 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use callmemaybe::{config::Config, escalation, http, state::AppState};
+use callmemaybe::{
+    config::{Channel, Config},
+    escalation, http,
+    state::AppState,
+};
 use jiff::Timestamp;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -33,6 +37,18 @@ async fn main() -> Result<()> {
         until = %oncall.until,
         "callmemaybe starting"
     );
+    let sms_steps = state
+        .config
+        .escalation
+        .steps
+        .iter()
+        .any(|s| s.via == Channel::Sms);
+    if sms_steps && !state.config.provider.sms_enabled() {
+        warn!(
+            "escalation has via: sms steps but texting is off, so they will call instead; \
+             set provider.sms: true to text"
+        );
+    }
 
     let escalation = tokio::spawn(escalation::run(state.clone()));
 

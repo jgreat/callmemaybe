@@ -15,19 +15,24 @@ server:
 database:
   path: /data/callmemaybe.db
 
-# Public SMS terms, privacy policy and consent form, served at
-# <public_url>/legal/sms-terms, /legal/sms-privacy and /legal/sms-consent.
+# Only for texting: public SMS terms, privacy policy and consent form, served
+# at <public_url>/legal/sms-terms, /legal/sms-privacy and /legal/sms-consent.
 # Twilio's SMS registration (A2P 10DLC or toll-free verification) asks for
-# links to them. Remove to not serve them.
-legal:
-  organization: Example Corp
-  support_email: oncall@example.com
+# links to them.
+# legal:
+#   organization: Example Corp
+#   support_email: oncall@example.com
 
+# For a dry run that places no calls, use `provider: { type: log }` instead;
+# it takes no other fields (except sms), so drop the Twilio ones below.
 provider:
-  type: twilio                      # or: log (dry run, no calls are placed)
+  type: twilio
   account_sid: "${TWILIO_ACCOUNT_SID}"
   auth_token: "${TWILIO_AUTH_TOKEN}"
   from_number: "+15550000000"
+  # Send texts for `via: sms` steps. Off by default because US texting needs
+  # carrier registration; while off, those steps call instead.
+  # sms: true
   # voice: Polly.Joanna
 
 people:
@@ -56,7 +61,7 @@ escalation:
   # sets its own ack_timeout.
   ack_timeout: 5m
   steps:
-    # - target: oncall              # text first: reply ACK to acknowledge
+    # - target: oncall              # text first (needs provider.sms: true): reply ACK
     #   via: sms
     #   ack_timeout: 2m
     - target: oncall                # whoever is on call now
