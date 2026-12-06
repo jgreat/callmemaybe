@@ -18,13 +18,17 @@ pub struct AppState {
     pub schedule: Schedule,
     pub db: Db,
     pub provider: Arc<dyn Provider>,
-    /// Poked when a new incident is created so escalation runs immediately.
+    /// Poked when a new incident is created, or a silence is removed, so
+    /// escalation runs immediately.
     pub wake: Notify,
     /// Set to `true` to stop the escalation loop from starting new calls.
     pub shutdown: watch::Sender<bool>,
     /// Calls that were placed but couldn't be saved, keyed by incident id.
     /// Retried every tick; those incidents aren't dialed again until saved.
     pub pending_saves: Mutex<HashMap<String, (NewCall, Cursor)>>,
+    /// The silence the escalation loop last saw holding pages, so it logs
+    /// once when paging is held and once when it resumes.
+    pub silenced_by: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -43,6 +47,7 @@ impl AppState {
             wake: Notify::new(),
             shutdown: watch::Sender::new(false),
             pending_saves: Mutex::new(HashMap::new()),
+            silenced_by: Mutex::new(None),
         }
     }
 

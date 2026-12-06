@@ -7,6 +7,10 @@
 //! advance the cursor, and set the next deadline the step's `ack_timeout`
 //! after the page was sent.
 //!
+//! While a silence is active nothing is paged: due incidents keep their
+//! cursor and deadline, so they page from where they left off once the
+//! silence ends (or is removed).
+//!
 //! Due incidents are paged concurrently, up to [`MAX_CONCURRENT_CALLS`] at a
 //! time, so a slow or timing-out provider can't hold up every other page.
 //!
@@ -73,7 +77,11 @@ pub async fn run(state: Arc<AppState>) {
 /// time. Returns once all of them are done.
 pub async fn tick(state: &AppState, clock: &impl Clock) -> Result<()> {
     retry_pending_saves(state).await;
-    let due = state.db.due(clock().as_second()).await?;
+    let now = clock().as_second();
+    if silenced(state, now).await? {
+        return Ok(());
+    }
+    let due = state.db.due(now).await?;
     stream::iter(due)
         .for_each_concurrent(MAX_CONCURRENT_CALLS, |inc| async move {
             if let Err(e) = page_if_still_due(state, &inc.id, clock).await {
@@ -101,6 +109,10 @@ async fn page_if_still_due(state: &AppState, id: &str, clock: &impl Clock) -> Re
     let still_due =
         inc.status == status::TRIGGERED && inc.next_action_at.is_some_and(|t| t <= now.as_second());
     if !still_due {
+        return Ok(());
+    }
+    // A silence may have started while this incident waited for a slot.
+    if state.db.active_silence(now.as_second()).await?.is_some() {
         return Ok(());
     }
     page(state, &inc, now, clock).await
@@ -254,6 +266,25 @@ async fn page(state: &AppState, inc: &Incident, now: Timestamp, clock: &impl Clo
             }
         }
     }
+}
+
+/// Whether a silence is holding pages at `now`. Logs when paging is held and
+/// when it resumes.
+async fn silenced(state: &AppState, now: i64) -> Result<bool> {
+    let active = state.db.active_silence(now).await?;
+    let mut seen = state.silenced_by.lock().unwrap();
+    match (&active, seen.as_deref()) {
+        (Some(s), prev) if prev != Some(s.id.as_str()) => info!(
+            silence = %s.id,
+            until = %Timestamp::from_second(s.ends_at).unwrap_or_default(),
+            reason = s.reason.as_deref().unwrap_or(""),
+            "paging silenced; holding pages"
+        ),
+        (None, Some(prev)) => info!(silence = %prev, "silence over; paging resumes"),
+        _ => {}
+    }
+    *seen = active.map(|s| s.id);
+    Ok(seen.is_some())
 }
 
 /// Retry saving calls whose earlier save failed.
