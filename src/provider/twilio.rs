@@ -268,6 +268,10 @@ fn verify_signature(auth_token: &str, url: &str, params: &[(String, String)], si
             .into()
 }
 
+/// Escape text for TwiML. Characters XML 1.0 doesn't allow at all (most
+/// control characters, U+FFFE, U+FFFF) are dropped, since alert text comes
+/// from Grafana and the API and one of them would make Twilio reject the
+/// whole response.
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -277,6 +281,8 @@ fn xml_escape(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if c.is_control() || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             _ => out.push(c),
         }
     }
@@ -423,6 +429,11 @@ mod tests {
         let r = post(&twilio(), SMS_PATH, &params, false).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
         assert!(r.event.is_none());
+    }
+
+    #[test]
+    fn xml_escape_drops_characters_xml_forbids() {
+        assert_eq!(xml_escape("a\0b\u{1}c\u{FFFE}d\te\nf é"), "abcd\te\nf é");
     }
 
     #[test]

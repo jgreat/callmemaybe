@@ -16,6 +16,7 @@ use crate::{
 
 const MAX_TITLE_CHARS: usize = 100;
 const MAX_SUMMARY_CHARS: usize = 300;
+const MAX_BY_CHARS: usize = 40;
 
 /// The text sent to page someone about `inc`.
 pub fn message(inc: &Incident) -> String {
@@ -165,9 +166,10 @@ async fn ack(state: &AppState, inc: &Incident, by: &str, now: i64) -> Result<Str
     let current = state.db.get(&inc.id).await?;
     Ok(match current.as_ref().map(|i| i.status.as_str()) {
         Some(status::ACKNOWLEDGED) => {
+            // `by` can be any string the API was given.
             let who = current
                 .and_then(|i| i.acknowledged_by)
-                .unwrap_or_else(|| "someone".into());
+                .map_or_else(|| "someone".into(), |b| truncate(&b, MAX_BY_CHARS));
             format!("#{n} was already acknowledged by {who}.")
         }
         Some(status::RESOLVED) => format!("#{n} is already resolved."),

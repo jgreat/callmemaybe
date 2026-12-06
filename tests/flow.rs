@@ -778,6 +778,32 @@ async fn text_reply_with_number_acks() {
         format!("#1 was already acknowledged by {BOB}.")
     );
     assert_eq!(text_in(&state, ALICE, "ack 9").await, "No incident #9.");
+
+    // An API ack can name anyone at any length; the answer stays short.
+    let (_, body) = send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        alert("firing", "Other"),
+    )
+    .await;
+    let id = body["incident"].as_str().unwrap();
+    let long = format!("ops\n{}", "x".repeat(2000));
+    send(
+        &state,
+        "POST",
+        &format!("/api/incidents/{id}/ack"),
+        Some("api-secret"),
+        serde_json::json!({ "by": long }).to_string(),
+    )
+    .await;
+    let answer = text_in(&state, ALICE, "ack 2").await;
+    assert!(
+        answer.starts_with("#2 was already acknowledged by ops xxx"),
+        "{answer}"
+    );
+    assert!(answer.chars().count() < 100, "{answer}");
 }
 
 #[tokio::test]
