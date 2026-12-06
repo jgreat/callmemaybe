@@ -25,6 +25,11 @@ config:
     api_token: "${API_TOKEN}"
   database:
     path: /data/callmemaybe.db
+  # SMS terms, privacy policy and consent form at <public_url>/legal/...
+  # (routed by ingress.webhooks). Needed for Twilio's SMS registration.
+  # legal:
+  #   organization: Example Corp
+  #   support_email: oncall@example.com
   provider:
     type: log
     # type: twilio

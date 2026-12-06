@@ -22,6 +22,19 @@ pub struct Config {
     #[serde(default)]
     pub overrides: Vec<Override>,
     pub escalation: EscalationConfig,
+    /// Public SMS terms, privacy policy and consent form. Not served if unset.
+    #[serde(default)]
+    pub legal: Option<LegalConfig>,
+}
+
+/// Values filled into the pages served at `/legal/...`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegalConfig {
+    /// Who sends the texts, e.g. `Example Corp`.
+    pub organization: String,
+    /// Where people can get help or ask about their data.
+    pub support_email: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -252,6 +265,18 @@ impl Config {
             }
         }
 
+        if let Some(legal) = &self.legal {
+            if legal.organization.trim().is_empty() {
+                bail!("legal.organization must not be empty");
+            }
+            if !is_plain_email(&legal.support_email) {
+                bail!(
+                    "legal.support_email {:?} must be a plain email address (name@domain)",
+                    legal.support_email
+                );
+            }
+        }
+
         if self.escalation.steps.is_empty() {
             bail!("escalation.steps must not be empty");
         }
@@ -282,6 +307,23 @@ fn is_e164(phone: &str) -> bool {
     (7..=15).contains(&digits.len())
         && digits.chars().all(|c| c.is_ascii_digit())
         && !digits.starts_with('0')
+}
+
+/// `name@domain.tld` with no characters that would change a `mailto:` link
+/// (`?`, `&`, `,`, whitespace, ...). Not a full RFC 5322 check.
+fn is_plain_email(s: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || "._%+-".contains(c);
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && local.chars().all(ok)
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
 /// Replace `${VAR}` in every string value (not keys) of a parsed YAML document.
@@ -514,6 +556,33 @@ escalation:
         ))
         .unwrap_err();
         assert!(format!("{err:#}").contains("fractional seconds"));
+    }
+
+    #[test]
+    fn validates_legal() {
+        let with = |org: &str, email: &str| {
+            format!("{SAMPLE}legal: {{ organization: \"{org}\", support_email: \"{email}\" }}\n")
+        };
+        let cfg = Config::parse(&with("Example Corp", "oncall@example.com")).unwrap();
+        assert_eq!(cfg.legal.unwrap().organization, "Example Corp");
+        assert!(Config::parse(SAMPLE).unwrap().legal.is_none());
+        for (org, email, err) in [
+            ("", "oncall@example.com", "legal.organization"),
+            ("Example Corp", "oncall", "legal.support_email"),
+            ("Example Corp", "on call@example.com", "legal.support_email"),
+            ("Example Corp", "a@", "legal.support_email"),
+            ("Example Corp", "@example.com", "legal.support_email"),
+            ("Example Corp", "a@localhost", "legal.support_email"),
+            (
+                "Example Corp",
+                "a@example.com?cc=b@example.com",
+                "legal.support_email",
+            ),
+            ("Example Corp", "a@b@example.com", "legal.support_email"),
+        ] {
+            let e = Config::parse(&with(org, email)).unwrap_err();
+            assert!(format!("{e:#}").contains(err), "{org:?} {email:?}: {e:#}");
+        }
     }
 
     #[test]

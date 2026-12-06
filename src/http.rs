@@ -3,6 +3,7 @@
 //! - `POST /webhook/grafana`            Grafana webhook contact point (bearer `webhook_token`)
 //! - `POST /callbacks/{provider}/...`   voice provider callbacks (provider-authenticated)
 //! - `GET  /healthz`                    liveness/readiness
+//! - `GET  /legal/...`                  SMS terms, privacy policy, consent form (if `legal` is set)
 //! - `/api/...`                         management API (bearer `api_token`; disabled if unset)
 
 use std::sync::Arc;
@@ -38,12 +39,34 @@ pub fn router(state: Arc<AppState>) -> Router {
             require_api_token,
         ));
 
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/webhook/grafana", post(grafana_webhook))
         .route("/callbacks/{provider}/{*rest}", post(provider_callback))
-        .nest("/api", api)
-        .with_state(state)
+        .nest("/api", api);
+    if let Some(legal) = &state.config.legal {
+        for (path, html) in crate::legal::render(&state.config, legal) {
+            let html = Bytes::from(html);
+            router = router.route(&path, get(move || static_page(html.clone())));
+        }
+    }
+    router.with_state(state)
+}
+
+/// A static HTML page. The pages have no scripts and only inline styles.
+async fn static_page(html: Bytes) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 pub struct AppError(anyhow::Error);

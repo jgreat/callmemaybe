@@ -3,6 +3,7 @@ pub mod db;
 pub mod escalation;
 pub mod grafana;
 pub mod http;
+pub mod legal;
 pub mod provider;
 pub mod schedule;
 pub mod state;
