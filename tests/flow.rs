@@ -116,6 +116,7 @@ escalation:
   steps:
     - { target: oncall, attempts: 2 }
     - { target: carol }
+legal: { organization: Example Corp, support_email: oncall@example.com }
 "#;
 
 fn alert(status: &str, name: &str) -> String {
@@ -614,4 +615,44 @@ async fn unsaved_call_is_not_redialed_and_is_saved_later() {
     let saved = state.db.calls_for(&id).await.unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(inc.next_action_at, Some(saved[0].created_at + 5 * 60));
+}
+
+#[tokio::test]
+async fn serves_legal_pages_only_when_configured() {
+    let (state, _) = setup().await;
+    for page in ["sms-terms", "sms-privacy", "sms-consent"] {
+        let resp = router(state.clone())
+            .oneshot(
+                Request::get(format!("/legal/{page}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{page}");
+        assert_eq!(resp.headers()["content-type"], "text/html; charset=utf-8");
+        assert!(resp.headers().contains_key("content-security-policy"));
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&body).contains("Example Corp"),
+            "{page}"
+        );
+    }
+
+    let cfg = Config::parse(&CONFIG.replace(
+        "legal: { organization: Example Corp, support_email: oncall@example.com }\n",
+        "",
+    ))
+    .unwrap();
+    let db = Db::connect(":memory:").await.unwrap();
+    let state = Arc::new(AppState::new(cfg, db, Arc::new(MockProvider::default())));
+    let resp = router(state)
+        .oneshot(
+            Request::get("/legal/sms-terms")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

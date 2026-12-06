@@ -15,6 +15,14 @@ server:
 database:
   path: /data/callmemaybe.db
 
+# Public SMS terms, privacy policy and consent form, served at
+# <public_url>/legal/sms-terms, /legal/sms-privacy and /legal/sms-consent.
+# Twilio's SMS registration (A2P 10DLC or toll-free verification) asks for
+# links to them. Remove to not serve them.
+legal:
+  organization: Example Corp
+  support_email: oncall@example.com
+
 provider:
   type: twilio                      # or: log (dry run, no calls are placed)
   account_sid: "${TWILIO_ACCOUNT_SID}"

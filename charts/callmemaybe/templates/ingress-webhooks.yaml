@@ -42,5 +42,13 @@ spec:
                 name: {{ include "callmemaybe.fullname" $ }}
                 port:
                   name: http
+          # SMS terms, privacy policy and consent form (served if config.legal is set).
+          - path: /legal
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "callmemaybe.fullname" $ }}
+                port:
+                  name: http
 {{- end }}
 {{- end }}

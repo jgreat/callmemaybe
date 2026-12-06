@@ -79,6 +79,31 @@ If the log shows `rejected Twilio callback with invalid signature`, compare the
 URL in that warning with the request URL in Twilio's call log (Monitor → Logs →
 Calls). If Twilio can't reach the callback, the call log shows error 11200.
 
+### SMS terms, privacy policy and consent form
+
+Registering to send texts to US phones (A2P 10DLC, or toll-free verification)
+requires public links to SMS terms and a privacy policy, and a description of
+how people opt in. This applies to internal alerts too, not only marketing.
+callmemaybe serves simple versions of all three when `legal` is set in the
+config:
+
+```yaml
+legal:
+  organization: Example Corp
+  support_email: oncall@example.com
+```
+
+| Page | URL |
+|---|---|
+| Terms and conditions | `<public_url>/legal/sms-terms` |
+| Privacy policy | `<public_url>/legal/sms-privacy` |
+| Consent form, to print and sign | `<public_url>/legal/sms-consent` |
+
+The text is in [templates/legal/](templates/legal/) and is compiled into the
+binary. Review it against your organization's own policies before you submit
+the links; to change it, edit the templates and rebuild. Without `legal`, these
+pages return 404.
+
 ## API
 
 Requires `Authorization: Bearer <api_token>`. If `api_token` is unset or empty,
@@ -204,9 +229,9 @@ loop are single-instance.
 The chart has two ingresses, each with its own `enabled`, `className`,
 `annotations`, `host` and `tls`:
 
-- `ingress.webhooks` routes `/webhook` (Grafana) and `/callbacks` (the voice
-  provider). It must be reachable from the internet, and
-  `config.server.public_url` must point at its host.
+- `ingress.webhooks` routes `/webhook` (Grafana), `/callbacks` (the voice
+  provider) and `/legal` (the SMS terms pages). It must be reachable from the
+  internet, and `config.server.public_url` must point at its host.
 - `ingress.api` routes `/api`. It can use a different host or ingress class to
   keep the API internal.
 
