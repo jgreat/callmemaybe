@@ -49,11 +49,35 @@ group-by setting controls what counts as one incident.
 
 ### Twilio
 
-1. Buy a voice-capable number and put it in `provider.from_number`.
-2. Set `account_sid` and `auth_token`.
-3. `server.public_url` must be reachable from the internet at exactly that URL.
-   Twilio signs the full callback URL, so a proxy that rewrites paths or hosts
-   breaks the signature check.
+In the [Twilio console](https://console.twilio.com):
+
+1. **Buy a phone number** with Voice capability (Phone Numbers → Buy a
+   number). Put it in `provider.from_number` in E.164 format (`+15551234567`).
+   Leave the number's "A call comes in" setting alone: callmemaybe only places
+   outgoing calls.
+2. **Copy the Account SID and Auth Token** from the console's home page into
+   `provider.account_sid` and `provider.auth_token`. Use the main Auth Token,
+   not an API key: it also checks the signature on Twilio's callbacks.
+3. **Allow calls to your on-call numbers' countries** under Voice → Settings →
+   Geo permissions.
+4. **On a trial account**, Twilio only calls numbers listed under Phone Numbers
+   → Verified Caller IDs, and plays a trial message that asks the callee to
+   press a key before the alert is read. Upgrade the account to remove both.
+
+You don't set a callback or webhook URL in Twilio. Each call carries its own
+callback, `<public_url>/callbacks/twilio/gather/<incident id>`, which Twilio
+POSTs the keypress to. For that to work:
+
+- `server.public_url` must be reachable from the internet, with the exact scheme
+  and host Twilio will call.
+- A proxy in front must pass `/callbacks/...` through without rewriting the
+  path. Twilio signs the full URL, and callmemaybe checks the signature
+  against `public_url` plus the request path. Rewriting the Host header is fine.
+
+To test, page yourself with `POST /api/incidents` (see [API](#api)) and press 1.
+If the log shows `rejected Twilio callback with invalid signature`, compare the
+URL in that warning with the request URL in Twilio's call log (Monitor → Logs →
+Calls). If Twilio can't reach the callback, the call log shows error 11200.
 
 ## API
 
