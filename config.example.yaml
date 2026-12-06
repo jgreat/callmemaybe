@@ -23,8 +23,10 @@ database:
 #   organization: Example Corp
 #   support_email: oncall@example.com
 
+# For a dry run that places no calls, use `provider: { type: log }` instead;
+# it takes no other fields (except sms), so drop the Twilio ones below.
 provider:
-  type: twilio                      # or: log (dry run, no calls are placed)
+  type: twilio
   account_sid: "${TWILIO_ACCOUNT_SID}"
   auth_token: "${TWILIO_AUTH_TOKEN}"
   from_number: "+15550000000"
