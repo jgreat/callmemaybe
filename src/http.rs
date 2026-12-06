@@ -1,7 +1,7 @@
 //! HTTP routes.
 //!
 //! - `POST /webhook/grafana`            Grafana webhook contact point (bearer `webhook_token`)
-//! - `POST /callbacks/{provider}/...`   voice provider callbacks (provider-authenticated)
+//! - `POST /callbacks/{provider}/...`   call keypresses and text replies (provider-authenticated)
 //! - `GET  /healthz`                    liveness/readiness
 //! - `GET  /legal/...`                  SMS terms, privacy policy, consent form (if `legal` is set)
 //! - `/api/...`                         management API (bearer `api_token`; disabled if unset)
@@ -23,7 +23,12 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tracing::{error, info};
 
-use crate::{grafana::WebhookPayload, provider::CallbackRequest, state::AppState};
+use crate::{
+    grafana::WebhookPayload,
+    provider::{CallbackEvent, CallbackRequest},
+    sms,
+    state::AppState,
+};
 
 type St = State<Arc<AppState>>;
 
@@ -181,7 +186,7 @@ async fn provider_callback(
         .path_and_query()
         .map(|p| p.as_str())
         .unwrap_or_else(|| uri.path());
-    let resp = st
+    let mut resp = st
         .provider
         .handle_callback(CallbackRequest {
             path_and_query,
@@ -189,8 +194,8 @@ async fn provider_callback(
             body: &body,
         })
         .await;
-    if let Some(ack) = &resp.ack {
-        match st
+    match resp.event.take() {
+        Some(CallbackEvent::Ack(ack)) => match st
             .db
             .acknowledge(&ack.incident_id, &ack.by, Timestamp::now().as_second())
             .await?
@@ -199,7 +204,12 @@ async fn provider_callback(
             None => {
                 info!(incident = %ack.incident_id, "ack received for incident that is not triggered")
             }
+        },
+        Some(CallbackEvent::Sms(reply)) => {
+            let answer = sms::handle_reply(&st, &reply, Timestamp::now().as_second()).await?;
+            resp = st.provider.sms_response(answer.as_deref());
         }
+        None => {}
     }
     Ok((
         resp.status,

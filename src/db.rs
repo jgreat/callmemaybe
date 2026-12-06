@@ -1,9 +1,13 @@
-//! SQLite persistence for incidents and call attempts.
+//! SQLite persistence for incidents and page attempts (calls and texts).
 //!
 //! Timestamps are stored as unix seconds so SQL comparisons are numeric.
+//!
+//! [`SCHEMA`] is the original schema; later changes are [`MIGRATIONS`],
+//! applied in order and tracked with SQLite's `user_version`.
 
 use std::{str::FromStr, time::Duration};
 
+use crate::config::Channel;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use sqlx::{
@@ -46,6 +50,49 @@ CREATE TABLE IF NOT EXISTS call_attempts (
 CREATE INDEX IF NOT EXISTS call_attempts_incident ON call_attempts(incident_id);
 "#;
 
+/// Schema changes after [`SCHEMA`]. Entry `i` takes `user_version` from `i`
+/// to `i + 1`. Append only: never edit or reorder an entry once released.
+const MIGRATIONS: &[&str] = &[
+    // 1: a short incident number to reply to texts with, and the channel
+    //    (call or sms) of each page attempt.
+    r#"
+    ALTER TABLE incidents ADD COLUMN number INTEGER;
+    UPDATE incidents SET number = r.n
+    FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY created_at, rowid) AS n FROM incidents) AS r
+    WHERE incidents.id = r.id;
+    CREATE UNIQUE INDEX incidents_number ON incidents(number);
+    ALTER TABLE call_attempts ADD COLUMN channel TEXT NOT NULL DEFAULT 'call';
+    CREATE INDEX call_attempts_phone ON call_attempts(phone);
+    "#,
+];
+
+/// Apply the migrations `pool` hasn't had yet, each in its own transaction.
+async fn migrate(pool: &SqlitePool) -> Result<()> {
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let version = i as i64 + 1;
+        let mut tx = pool.begin().await?;
+        let current: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        if current >= version {
+            continue;
+        }
+        sqlx::raw_sql(*sql)
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("applying migration {version}"))?;
+        // PRAGMA doesn't take bound parameters; `version` is an integer we
+        // computed, not input.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {version}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 pub mod status {
     pub const TRIGGERED: &str = "triggered";
     pub const ACKNOWLEDGED: &str = "acknowledged";
@@ -55,6 +102,9 @@ pub mod status {
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Incident {
     pub id: String,
+    /// Short number for SMS replies ("reply 1 42"): one more than the
+    /// highest so far, so unique as long as incidents aren't deleted.
+    pub number: i64,
     pub group_key: String,
     pub status: String,
     pub title: String,
@@ -79,6 +129,8 @@ pub struct Incident {
 pub struct CallAttempt {
     pub id: i64,
     pub incident_id: String,
+    /// `call` or `sms`.
+    pub channel: String,
     pub person: String,
     pub phone: String,
     pub provider_call_id: Option<String>,
@@ -97,10 +149,12 @@ pub struct Cursor {
     pub next_action_at: Option<i64>,
 }
 
-/// A call attempt to record. Owned, so a failed save can be kept and retried.
+/// A page attempt (call or text) to record. Owned, so a failed save can be
+/// kept and retried.
 #[derive(Debug, Clone)]
 pub struct NewCall {
     pub incident_id: String,
+    pub channel: Channel,
     pub person: String,
     pub phone: String,
     pub provider_call_id: Option<String>,
@@ -160,6 +214,7 @@ impl Db {
             .execute(&pool)
             .await
             .context("applying schema")?;
+        migrate(&pool).await.context("migrating database")?;
         Ok(Self { pool })
     }
 
@@ -186,8 +241,9 @@ impl Db {
         let inc: Incident = sqlx::query_as(
             r#"
             INSERT INTO incidents
-                (id, group_key, status, title, summary, created_at, updated_at, next_action_at)
-            VALUES (?1, ?2, 'triggered', ?3, ?4, ?5, ?5, ?5)
+                (id, number, group_key, status, title, summary, created_at, updated_at, next_action_at)
+            VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM incidents),
+                    ?2, 'triggered', ?3, ?4, ?5, ?5, ?5)
             ON CONFLICT(group_key) WHERE status != 'resolved'
             DO UPDATE SET title = excluded.title,
                           summary = excluded.summary,
@@ -264,6 +320,30 @@ impl Db {
             .await?)
     }
 
+    pub async fn get_by_number(&self, number: i64) -> Result<Option<Incident>> {
+        Ok(sqlx::query_as("SELECT * FROM incidents WHERE number = ?1")
+            .bind(number)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// Triggered incidents that `phone` has been paged about, by call or
+    /// text, lowest number first. Pages that failed to send don't count.
+    pub async fn triggered_paged_to(&self, phone: &str) -> Result<Vec<Incident>> {
+        Ok(sqlx::query_as(
+            r#"
+            SELECT * FROM incidents
+            WHERE status = 'triggered'
+              AND id IN (SELECT incident_id FROM call_attempts
+                         WHERE phone = ?1 AND error IS NULL)
+            ORDER BY number
+            "#,
+        )
+        .bind(phone)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn list(&self, open_only: bool, limit: i64) -> Result<Vec<Incident>> {
         let sql = if open_only {
             "SELECT * FROM incidents WHERE status != 'resolved' ORDER BY created_at DESC LIMIT ?1"
@@ -305,11 +385,13 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             r#"
-            INSERT INTO call_attempts (incident_id, person, phone, provider_call_id, error, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO call_attempts
+                (incident_id, channel, person, phone, provider_call_id, error, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
         )
         .bind(&call.incident_id)
+        .bind(call.channel.as_str())
         .bind(&call.person)
         .bind(&call.phone)
         .bind(&call.provider_call_id)
@@ -396,6 +478,7 @@ mod tests {
         let (a, _) = db.upsert_firing("g1", "t", "s", 100).await.unwrap();
         let call = NewCall {
             incident_id: a.id.clone(),
+            channel: Channel::Call,
             person: "alice".into(),
             phone: "+15550000001".into(),
             provider_call_id: Some("CA1".into()),
@@ -426,6 +509,91 @@ mod tests {
         let a = db.get(&a.id).await.unwrap().unwrap();
         assert_eq!((a.attempt, a.next_action_at), (1, None));
         assert_eq!(db.calls_for(&a.id).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn numbers_incidents_and_finds_pages_by_phone() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let (a, _) = db.upsert_firing("g1", "t", "s", 100).await.unwrap();
+        let (b, _) = db.upsert_firing("g2", "t", "s", 100).await.unwrap();
+        let (a2, _) = db.upsert_firing("g1", "t", "s", 200).await.unwrap();
+        assert_eq!((a.number, b.number, a2.number), (1, 2, 1));
+        assert_eq!(db.get_by_number(2).await.unwrap().unwrap().id, b.id);
+        assert!(db.get_by_number(3).await.unwrap().is_none());
+
+        let page = |id: &str, channel, phone: &str| NewCall {
+            incident_id: id.into(),
+            channel,
+            person: "p".into(),
+            phone: phone.into(),
+            provider_call_id: None,
+            error: None,
+            at: 110,
+        };
+        let cursor = Cursor {
+            step_index: 0,
+            attempt: 1,
+            cycle: 0,
+            next_action_at: Some(400),
+        };
+        let failed = NewCall {
+            error: Some("undeliverable".into()),
+            ..page(&b.id, Channel::Sms, "+1")
+        };
+        for call in [
+            page(&a.id, Channel::Sms, "+1"),
+            page(&a.id, Channel::Call, "+1"),
+            page(&b.id, Channel::Call, "+2"),
+            failed,
+        ] {
+            db.record_call_and_advance(&call, &cursor).await.unwrap();
+        }
+        let ids = |v: Vec<Incident>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(db.triggered_paged_to("+1").await.unwrap()),
+            std::slice::from_ref(&a.id)
+        );
+        assert_eq!(db.calls_for(&a.id).await.unwrap()[0].channel, "sms");
+
+        db.acknowledge(&a.id, "x", 120).await.unwrap();
+        assert!(db.triggered_paged_to("+1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn migrates_existing_database() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(SCHEMA).execute(&pool).await.unwrap();
+        for (id, created) in [("b", 200), ("a", 100)] {
+            sqlx::query(
+                "INSERT INTO incidents (id, group_key, status, title, summary, created_at, updated_at)
+                 VALUES (?1, ?1, 'triggered', 't', 's', ?2, ?2)",
+            )
+            .bind(id)
+            .bind(created)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO call_attempts (incident_id, person, phone, created_at) VALUES ('a', 'p', '+1', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        migrate(&pool).await.unwrap();
+        migrate(&pool).await.unwrap(); // idempotent
+        let db = Db { pool };
+        // Existing incidents are numbered by creation time.
+        assert_eq!(db.get("a").await.unwrap().unwrap().number, 1);
+        assert_eq!(db.get("b").await.unwrap().unwrap().number, 2);
+        assert_eq!(db.calls_for("a").await.unwrap()[0].channel, "call");
+        let (c, _) = db.upsert_firing("c", "t", "s", 300).await.unwrap();
+        assert_eq!(c.number, 3);
     }
 
     #[tokio::test]

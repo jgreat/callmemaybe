@@ -94,6 +94,11 @@ pub struct Person {
     pub name: String,
     /// E.164 phone number, e.g. `+15551234567`.
     pub phone: String,
+    /// Whether this person may be texted. If `false` (they didn't agree to
+    /// texts, or opted out), `via: sms` steps call them instead, with the
+    /// step's own `ack_timeout`.
+    #[serde(default = "yes")]
+    pub sms: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,7 +124,8 @@ pub struct Override {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EscalationConfig {
-    /// How long to wait for an acknowledgement after each call.
+    /// How long to wait for an acknowledgement after each page, unless the
+    /// step sets its own.
     #[serde(deserialize_with = "duration::deserialize")]
     pub ack_timeout: Duration,
     pub steps: Vec<EscalationStep>,
@@ -133,9 +139,40 @@ pub struct EscalationConfig {
 pub struct EscalationStep {
     /// `oncall`, `next` (next person in the rotation), or a person's name.
     pub target: Target,
-    /// How many times to call this target before moving to the next step.
+    /// How to reach the target: `call` (default) or `sms`.
+    #[serde(default)]
+    pub via: Channel,
+    /// How many times to page this target before moving to the next step.
     #[serde(default = "one")]
     pub attempts: u32,
+    /// How long to wait for an acknowledgement after each page in this step.
+    /// Defaults to `escalation.ack_timeout`.
+    #[serde(default, deserialize_with = "duration::deserialize_opt")]
+    pub ack_timeout: Option<Duration>,
+}
+
+impl EscalationStep {
+    pub fn ack_timeout(&self, esc: &EscalationConfig) -> Duration {
+        self.ack_timeout.unwrap_or(esc.ack_timeout)
+    }
+}
+
+/// How a person is paged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Call,
+    Sms,
+}
+
+impl Channel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Channel::Call => "call",
+            Channel::Sms => "sms",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -166,6 +203,10 @@ fn default_db_path() -> String {
 
 fn one() -> u32 {
     1
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Config {
@@ -290,6 +331,14 @@ impl Config {
             if s.attempts == 0 {
                 bail!("escalation.steps[{i}].attempts must be at least 1");
             }
+            if let Some(t) = s.ack_timeout {
+                if t.is_zero() {
+                    bail!("escalation.steps[{i}].ack_timeout must be greater than zero");
+                }
+                if t > MAX_DURATION {
+                    bail!("escalation.steps[{i}].ack_timeout must be at most 365d");
+                }
+            }
             if let Target::Person(name) = &s.target {
                 known(name, &format!("escalation.steps[{i}]"))?;
             }
@@ -380,6 +429,10 @@ mod duration {
                 "invalid duration {s:?}: expected a whole number followed by s, m, h or d (e.g. 5m, 7d)"
             ))
         })
+    }
+
+    pub fn deserialize_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+        deserialize(d).map(Some)
     }
 
     fn parse(s: &str) -> Option<Duration> {
@@ -597,6 +650,41 @@ escalation:
         ] {
             let e = Config::parse(&with(org, email)).unwrap_err();
             assert!(format!("{e:#}").contains(err), "{org:?} {email:?}: {e:#}");
+        }
+    }
+
+    #[test]
+    fn people_take_texts_unless_sms_false() {
+        let cfg = Config::parse(&SAMPLE.replace(
+            r#"{ name: bob, phone: "+15550000002" }"#,
+            r#"{ name: bob, phone: "+15550000002", sms: false }"#,
+        ))
+        .unwrap();
+        assert!(cfg.people[0].sms);
+        assert!(!cfg.people[1].sms);
+    }
+
+    #[test]
+    fn parses_step_channel_and_timeout() {
+        let cfg = Config::parse(&SAMPLE.replace(
+            "- { target: next }",
+            "- { target: next, via: sms, ack_timeout: 2m }",
+        ))
+        .unwrap();
+        let esc = &cfg.escalation;
+        assert_eq!(esc.steps[0].via, Channel::Call);
+        assert_eq!(esc.steps[0].ack_timeout(esc), Duration::from_secs(300));
+        assert_eq!(esc.steps[1].via, Channel::Sms);
+        assert_eq!(esc.steps[1].ack_timeout(esc), Duration::from_secs(120));
+
+        for (step, err) in [
+            ("{ target: next, via: email }", "unknown variant"),
+            ("{ target: next, ack_timeout: 0s }", "greater than zero"),
+            ("{ target: next, ack_timeout: 366d }", "at most 365d"),
+            ("{ target: next, ack_timeout: 2min }", "invalid duration"),
+        ] {
+            let e = Config::parse(&SAMPLE.replace("{ target: next }", step)).unwrap_err();
+            assert!(format!("{e:#}").contains(err), "{step}: {e:#}");
         }
     }
 

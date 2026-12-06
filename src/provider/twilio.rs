@@ -1,8 +1,13 @@
 //! Twilio Programmable Voice.
 //!
 //! Calls are created with inline TwiML that reads the alert and gathers one
-//! digit. Twilio POSTs the digit to `/callbacks/twilio/gather/<incident id>`;
-//! that request is authenticated with Twilio's `X-Twilio-Signature`.
+//! digit. Twilio POSTs the digit to `/callbacks/twilio/gather/<incident id>`.
+//!
+//! Texts are sent with the Messages API. Replies arrive at
+//! `/callbacks/twilio/sms`, which must be set as the number's messaging
+//! webhook in the Twilio console; Twilio has no per-message reply URL.
+//!
+//! Every callback is authenticated with Twilio's `X-Twilio-Signature`.
 
 use std::time::Duration;
 
@@ -14,10 +19,15 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
-use super::{Ack, CallRequest, CallbackRequest, CallbackResponse, VoiceProvider};
+use super::{
+    Ack, CallRequest, CallbackEvent, CallbackRequest, CallbackResponse, Provider, SmsReply,
+    SmsRequest,
+};
 
 pub const DEFAULT_API_BASE: &str = "https://api.twilio.com";
 const GATHER_PREFIX: &str = "/callbacks/twilio/gather/";
+/// Set as the number's "A message comes in" webhook in the Twilio console.
+pub const SMS_PATH: &str = "/callbacks/twilio/sms";
 const TWIML: &str = "text/xml";
 
 pub struct TwilioSettings {
@@ -66,38 +76,18 @@ impl Twilio {
         )
     }
 
-    pub fn call_twiml(&self, incident_id: &str, message: &str) -> String {
-        let action = format!("{}{GATHER_PREFIX}{incident_id}", self.s.public_url);
-        format!(
-            "<Response>{}{}</Response>",
-            self.gather(&action, message),
-            self.say("No acknowledgement received. Goodbye.")
-        )
-    }
-}
-
-#[async_trait]
-impl VoiceProvider for Twilio {
-    fn name(&self) -> &'static str {
-        "twilio"
-    }
-
-    async fn place_call(&self, req: CallRequest<'_>) -> Result<String> {
+    /// POST to a Twilio REST resource (`Calls`, `Messages`) and return the
+    /// new resource's sid.
+    async fn create(&self, resource: &str, form: &[(&str, &str)]) -> Result<String> {
         let url = format!(
-            "{}/2010-04-01/Accounts/{}/Calls.json",
+            "{}/2010-04-01/Accounts/{}/{resource}.json",
             self.s.api_base, self.s.account_sid
         );
-        let twiml = self.call_twiml(req.incident_id, req.message);
         let resp = self
             .client
             .post(url)
             .basic_auth(&self.s.account_sid, Some(&self.s.auth_token))
-            .form(&[
-                ("To", req.to),
-                ("From", self.s.from_number.as_str()),
-                ("Twiml", twiml.as_str()),
-                ("Timeout", "30"),
-            ])
+            .form(form)
             .send()
             .await
             .context("calling Twilio API")?;
@@ -118,14 +108,60 @@ impl VoiceProvider for Twilio {
             .to_string())
     }
 
+    pub fn call_twiml(&self, incident_id: &str, message: &str) -> String {
+        let action = format!("{}{GATHER_PREFIX}{incident_id}", self.s.public_url);
+        format!(
+            "<Response>{}{}</Response>",
+            self.gather(&action, message),
+            self.say("No acknowledgement received. Goodbye.")
+        )
+    }
+}
+
+#[async_trait]
+impl Provider for Twilio {
+    fn name(&self) -> &'static str {
+        "twilio"
+    }
+
+    async fn place_call(&self, req: CallRequest<'_>) -> Result<String> {
+        let twiml = self.call_twiml(req.incident_id, req.message);
+        self.create(
+            "Calls",
+            &[
+                ("To", req.to),
+                ("From", self.s.from_number.as_str()),
+                ("Twiml", twiml.as_str()),
+                ("Timeout", "30"),
+            ],
+        )
+        .await
+    }
+
+    async fn send_sms(&self, req: SmsRequest<'_>) -> Result<String> {
+        self.create(
+            "Messages",
+            &[
+                ("To", req.to),
+                ("From", self.s.from_number.as_str()),
+                ("Body", req.body),
+            ],
+        )
+        .await
+    }
+
     async fn handle_callback(&self, req: CallbackRequest<'_>) -> CallbackResponse {
         let path = req.path_and_query.split('?').next().unwrap_or_default();
-        let Some(incident_id) = path.strip_prefix(GATHER_PREFIX) else {
+        let route = if path == SMS_PATH {
+            Route::Sms
+        } else if let Some(id) = path.strip_prefix(GATHER_PREFIX) {
+            if uuid::Uuid::parse_str(id).is_err() {
+                return CallbackResponse::error(StatusCode::NOT_FOUND, "not found");
+            }
+            Route::Gather(id)
+        } else {
             return CallbackResponse::error(StatusCode::NOT_FOUND, "not found");
         };
-        if uuid::Uuid::parse_str(incident_id).is_err() {
-            return CallbackResponse::error(StatusCode::NOT_FOUND, "not found");
-        }
 
         let params: Vec<(String, String)> = match serde_urlencoded::from_bytes(req.body) {
             Ok(p) => p,
@@ -149,33 +185,60 @@ impl VoiceProvider for Twilio {
                 .map(|(_, v)| v.as_str())
                 .unwrap_or_default()
         };
-        if param("Digits") == "1" {
-            CallbackResponse {
+        match route {
+            Route::Sms => CallbackResponse {
+                // Replaced with the answer by the HTTP handler.
+                event: Some(CallbackEvent::Sms(SmsReply {
+                    from: param("From").to_string(),
+                    text: param("Body").to_string(),
+                })),
+                ..self.sms_response(None)
+            },
+            Route::Gather(incident_id) if param("Digits") == "1" => CallbackResponse {
                 status: StatusCode::OK,
                 content_type: TWIML,
                 body: format!(
                     "<Response>{}<Hangup/></Response>",
                     self.say("Acknowledged. Thank you. Goodbye.")
                 ),
-                ack: Some(Ack {
+                event: Some(CallbackEvent::Ack(Ack {
                     incident_id: incident_id.to_string(),
                     by: param("To").to_string(),
-                }),
-            }
-        } else {
-            let action = format!("{}{GATHER_PREFIX}{incident_id}", self.s.public_url);
-            CallbackResponse {
-                status: StatusCode::OK,
-                content_type: TWIML,
-                body: format!(
-                    "<Response>{}{}</Response>",
-                    self.gather(&action, "Sorry, that was not 1."),
-                    self.say("Goodbye.")
-                ),
-                ack: None,
+                })),
+            },
+            Route::Gather(incident_id) => {
+                let action = format!("{}{GATHER_PREFIX}{incident_id}", self.s.public_url);
+                CallbackResponse {
+                    status: StatusCode::OK,
+                    content_type: TWIML,
+                    body: format!(
+                        "<Response>{}{}</Response>",
+                        self.gather(&action, "Sorry, that was not 1."),
+                        self.say("Goodbye.")
+                    ),
+                    event: None,
+                }
             }
         }
     }
+
+    fn sms_response(&self, text: Option<&str>) -> CallbackResponse {
+        let body = match text {
+            Some(t) => format!("<Response><Message>{}</Message></Response>", xml_escape(t)),
+            None => "<Response/>".to_string(),
+        };
+        CallbackResponse {
+            status: StatusCode::OK,
+            content_type: TWIML,
+            body,
+            event: None,
+        }
+    }
+}
+
+enum Route<'a> {
+    Gather(&'a str),
+    Sms,
 }
 
 /// Twilio request signature: base64(HMAC-SHA1(auth_token, url + sorted(key+value)...)).
@@ -280,14 +343,8 @@ mod tests {
         assert!(xml.contains(r#"action="https://pager.example.com/callbacks/twilio/gather/abc""#));
     }
 
-    async fn callback(t: &Twilio, digits: &str, sign: bool) -> CallbackResponse {
-        let id = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
-        let path = format!("{GATHER_PREFIX}{id}");
-        let params = p(&[
-            ("Digits", digits),
-            ("To", "+15550000001"),
-            ("CallSid", "CA1"),
-        ]);
+    async fn post(t: &Twilio, path: &str, params: &[(&str, &str)], sign: bool) -> CallbackResponse {
+        let params = p(params);
         let mut headers = HeaderMap::new();
         if sign {
             let sig = compute_signature(
@@ -299,11 +356,23 @@ mod tests {
         }
         let body = serde_urlencoded::to_string(&params).unwrap();
         t.handle_callback(CallbackRequest {
-            path_and_query: &path,
+            path_and_query: path,
             headers: &headers,
             body: body.as_bytes(),
         })
         .await
+    }
+
+    const ID: &str = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+
+    async fn callback(t: &Twilio, digits: &str, sign: bool) -> CallbackResponse {
+        let path = format!("{GATHER_PREFIX}{ID}");
+        let params = [
+            ("Digits", digits),
+            ("To", "+15550000001"),
+            ("CallSid", "CA1"),
+        ];
+        post(t, &path, &params, sign).await
     }
 
     #[tokio::test]
@@ -311,11 +380,11 @@ mod tests {
         let r = callback(&twilio(), "1", true).await;
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(
-            r.ack,
-            Some(Ack {
-                incident_id: "6f9619ff-8b86-4d01-b42d-00cf4fc964ff".into(),
+            r.event,
+            Some(CallbackEvent::Ack(Ack {
+                incident_id: ID.into(),
                 by: "+15550000001".into()
-            })
+            }))
         );
     }
 
@@ -323,7 +392,7 @@ mod tests {
     async fn other_digit_reprompts() {
         let r = callback(&twilio(), "2", true).await;
         assert_eq!(r.status, StatusCode::OK);
-        assert!(r.ack.is_none());
+        assert!(r.event.is_none());
         assert!(r.body.contains("<Gather"));
     }
 
@@ -331,6 +400,38 @@ mod tests {
     async fn unsigned_is_rejected() {
         let r = callback(&twilio(), "1", false).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN);
-        assert!(r.ack.is_none());
+        assert!(r.event.is_none());
+    }
+
+    #[tokio::test]
+    async fn signed_sms_reports_reply() {
+        let params = [
+            ("From", "+15550000001"),
+            ("Body", "1 42"),
+            ("MessageSid", "SM1"),
+        ];
+        let r = post(&twilio(), SMS_PATH, &params, true).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(
+            r.event,
+            Some(CallbackEvent::Sms(SmsReply {
+                from: "+15550000001".into(),
+                text: "1 42".into()
+            }))
+        );
+
+        let r = post(&twilio(), SMS_PATH, &params, false).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(r.event.is_none());
+    }
+
+    #[test]
+    fn sms_response_escapes_text() {
+        let t = twilio();
+        assert_eq!(
+            t.sms_response(Some("a <b> & c")).body,
+            "<Response><Message>a &lt;b&gt; &amp; c</Message></Response>"
+        );
+        assert_eq!(t.sms_response(None).body, "<Response/>");
     }
 }

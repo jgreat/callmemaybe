@@ -15,7 +15,10 @@ use callmemaybe::{
     db::{status, Db},
     escalation,
     http::router,
-    provider::{Ack, CallRequest, CallbackRequest, CallbackResponse, VoiceProvider},
+    provider::{
+        Ack, CallRequest, CallbackEvent, CallbackRequest, CallbackResponse, Provider, SmsReply,
+        SmsRequest,
+    },
     state::AppState,
 };
 use http_body_util::BodyExt;
@@ -25,6 +28,7 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct MockProvider {
     calls: Mutex<Vec<(String, String)>>, // (to, message)
+    texts: Mutex<Vec<(String, String)>>, // (to, body)
     state: OnceLock<Weak<AppState>>,
     /// During the n-th call (counting from 1), acknowledge every other open
     /// incident. 0 means never.
@@ -41,7 +45,7 @@ struct MockProvider {
 }
 
 #[async_trait]
-impl VoiceProvider for MockProvider {
+impl Provider for MockProvider {
     fn name(&self) -> &'static str {
         "mock"
     }
@@ -77,7 +81,26 @@ impl VoiceProvider for MockProvider {
         Ok("call-1".into())
     }
 
+    async fn send_sms(&self, req: SmsRequest<'_>) -> anyhow::Result<String> {
+        self.texts
+            .lock()
+            .unwrap()
+            .push((req.to.to_string(), req.body.to_string()));
+        Ok("sms-1".into())
+    }
+
     async fn handle_callback(&self, req: CallbackRequest<'_>) -> CallbackResponse {
+        if req.path_and_query == "/callbacks/mock/sms" {
+            let form: Vec<(String, String)> = serde_urlencoded::from_bytes(req.body).unwrap();
+            let get = |k: &str| form.iter().find(|(f, _)| f == k).unwrap().1.clone();
+            return CallbackResponse {
+                event: Some(CallbackEvent::Sms(SmsReply {
+                    from: get("From"),
+                    text: get("Body"),
+                })),
+                ..self.sms_response(None)
+            };
+        }
         let id = req
             .path_and_query
             .trim_start_matches("/callbacks/mock/ack/");
@@ -85,10 +108,19 @@ impl VoiceProvider for MockProvider {
             status: StatusCode::OK,
             content_type: "text/plain",
             body: "acked".into(),
-            ack: Some(Ack {
+            event: Some(CallbackEvent::Ack(Ack {
                 incident_id: id.into(),
                 by: "+15550000002".into(),
-            }),
+            })),
+        }
+    }
+
+    fn sms_response(&self, text: Option<&str>) -> CallbackResponse {
+        CallbackResponse {
+            status: StatusCode::OK,
+            content_type: "text/plain",
+            body: text.unwrap_or_default().into(),
+            event: None,
         }
     }
 }
@@ -142,7 +174,11 @@ fn at(t: Timestamp) -> impl Fn() -> Timestamp + Sync {
 }
 
 async fn setup() -> (Arc<AppState>, Arc<MockProvider>) {
-    let cfg = Config::parse(CONFIG).unwrap();
+    setup_with(CONFIG).await
+}
+
+async fn setup_with(config: &str) -> (Arc<AppState>, Arc<MockProvider>) {
+    let cfg = Config::parse(config).unwrap();
     let db = Db::connect(":memory:").await.unwrap();
     let provider = Arc::new(MockProvider::default());
     let state = Arc::new(AppState::new(cfg, db, provider.clone()));
@@ -186,6 +222,27 @@ async fn fire_alerts(state: &Arc<AppState>, n: usize) {
         )
         .await;
     }
+}
+
+/// Text `body` to the app from `from`; returns the app's answer.
+async fn text_in(state: &Arc<AppState>, from: &str, body: &str) -> String {
+    let form = serde_urlencoded::to_string([("From", from), ("Body", body)]).unwrap();
+    let resp = router(state.clone())
+        .oneshot(
+            Request::post("/callbacks/mock/sms")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn texts(p: &MockProvider) -> Vec<(String, String)> {
+    p.texts.lock().unwrap().clone()
 }
 
 fn calls(p: &MockProvider) -> Vec<String> {
@@ -655,4 +712,137 @@ async fn serves_legal_pages_only_when_configured() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+const ALICE: &str = "+15550000001";
+const BOB: &str = "+15550000002";
+
+#[tokio::test]
+async fn text_step_then_call_with_per_step_timeout() {
+    let cfg = CONFIG.replace(
+        "    - { target: oncall, attempts: 2 }\n    - { target: carol }",
+        "    - { target: oncall, via: sms, ack_timeout: 2m }\n    - { target: oncall }",
+    );
+    let (state, provider) = setup_with(&cfg).await;
+    fire_alerts(&state, 1).await;
+    let t0 = Timestamp::now();
+    let mins = |m| t0 + SignedDuration::from_mins(m);
+
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert!(calls(&provider).is_empty());
+    let sent = texts(&provider);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, ALICE);
+    assert!(
+        sent[0].1.starts_with("[callmemaybe #1] ")
+            && sent[0].1.ends_with("Reply 1 1 to acknowledge."),
+        "{}",
+        sent[0].1
+    );
+
+    // The text step waits its own 2m, not the global 5m.
+    escalation::tick(&state, &at(mins(1))).await.unwrap();
+    assert!(calls(&provider).is_empty());
+    escalation::tick(&state, &at(mins(2))).await.unwrap();
+    assert_eq!(calls(&provider), [ALICE]);
+
+    let id = state.db.list(true, 10).await.unwrap()[0].id.clone();
+    let channels: Vec<String> = state
+        .db
+        .calls_for(&id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.channel)
+        .collect();
+    assert_eq!(channels, ["sms", "call"]);
+}
+
+#[tokio::test]
+async fn text_reply_with_number_acks() {
+    let (state, _) = setup().await;
+    fire_alerts(&state, 1).await;
+    let inc = &state.db.list(true, 10).await.unwrap()[0];
+    assert_eq!(inc.number, 1);
+
+    assert_eq!(text_in(&state, BOB, "1 1").await, "Acknowledged #1: Alert0");
+    let inc = state.db.get(&inc.id).await.unwrap().unwrap();
+    assert_eq!(inc.status, status::ACKNOWLEDGED);
+    assert_eq!(inc.acknowledged_by.as_deref(), Some(BOB));
+
+    assert_eq!(
+        text_in(&state, ALICE, "ack #1").await,
+        format!("#1 was already acknowledged by {BOB}.")
+    );
+    assert_eq!(text_in(&state, ALICE, "1 9").await, "No incident #9.");
+}
+
+#[tokio::test]
+async fn bare_text_reply_acks_the_only_incident_paged_to_sender() {
+    let (state, _) = setup().await;
+    fire_alerts(&state, 2).await;
+    // Both incidents call alice.
+    escalation::tick(&state, &at(Timestamp::now()))
+        .await
+        .unwrap();
+
+    // Two waiting: ask which.
+    assert_eq!(
+        text_in(&state, ALICE, "1").await,
+        "2 incidents paged to you are waiting: #1, #2. Reply 1 <number> to acknowledge one."
+    );
+    // Bob wasn't paged about either.
+    assert!(text_in(&state, BOB, "1")
+        .await
+        .starts_with("Nothing paged to you"));
+
+    text_in(&state, ALICE, "1 1").await;
+    // Only #2 is left, so a bare 1 (to a call, by text) acks it.
+    assert_eq!(text_in(&state, ALICE, "1").await, "Acknowledged #2: Alert1");
+    assert!(state.db.due(i64::MAX).await.unwrap().is_empty());
+    assert!(text_in(&state, ALICE, "1")
+        .await
+        .starts_with("Nothing paged to you"));
+}
+
+#[tokio::test]
+async fn text_replies_from_strangers_and_keywords_get_no_answer() {
+    let (state, _) = setup().await;
+    fire_alerts(&state, 1).await;
+    // Not a configured person: ignored, nothing acked.
+    assert_eq!(text_in(&state, "+15559999999", "1 1").await, "");
+    assert_eq!(
+        state.db.list(true, 10).await.unwrap()[0].status,
+        status::TRIGGERED
+    );
+    // Twilio answers opt-out and help keywords itself.
+    assert_eq!(text_in(&state, ALICE, "STOP").await, "");
+    assert!(text_in(&state, ALICE, "on it")
+        .await
+        .starts_with("Reply 1 <number>"));
+}
+
+#[tokio::test]
+async fn sms_step_calls_people_who_dont_take_texts() {
+    let cfg = CONFIG
+        .replace(
+            r#"{ name: carol, phone: "+15550000003" }"#,
+            r#"{ name: carol, phone: "+15550000003", sms: false }"#,
+        )
+        .replace(
+            "    - { target: oncall, attempts: 2 }\n    - { target: carol }",
+            "    - { target: oncall, via: sms }\n    - { target: carol, via: sms }",
+        );
+    let (state, provider) = setup_with(&cfg).await;
+    fire_alerts(&state, 1).await;
+    let t0 = Timestamp::now();
+
+    // alice takes texts; carol doesn't, so carol's sms step becomes a call.
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    escalation::tick(&state, &at(t0 + SignedDuration::from_mins(5)))
+        .await
+        .unwrap();
+    assert_eq!(texts(&provider).len(), 1);
+    assert_eq!(texts(&provider)[0].0, ALICE);
+    assert_eq!(calls(&provider), ["+15550000003"]);
 }

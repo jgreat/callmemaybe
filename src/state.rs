@@ -9,7 +9,7 @@ use tokio::sync::{watch, Notify};
 use crate::{
     config::Config,
     db::{Cursor, Db, NewCall},
-    provider::VoiceProvider,
+    provider::Provider,
     schedule::Schedule,
 };
 
@@ -17,7 +17,7 @@ pub struct AppState {
     pub config: Config,
     pub schedule: Schedule,
     pub db: Db,
-    pub provider: Arc<dyn VoiceProvider>,
+    pub provider: Arc<dyn Provider>,
     /// Poked when a new incident is created so escalation runs immediately.
     pub wake: Notify,
     /// Set to `true` to stop the escalation loop from starting new calls.
@@ -34,7 +34,7 @@ impl AppState {
         Ok(Self::new(config, db, provider))
     }
 
-    pub fn new(config: Config, db: Db, provider: Arc<dyn VoiceProvider>) -> Self {
+    pub fn new(config: Config, db: Db, provider: Arc<dyn Provider>) -> Self {
         Self {
             schedule: Schedule::new(&config),
             config,
