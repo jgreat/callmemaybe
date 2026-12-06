@@ -271,7 +271,7 @@ async fn ack_incident(
 async fn resolve_incident(State(st): St, Path(id): Path<String>) -> HttpResult {
     match st.db.resolve(&id, Timestamp::now().as_second()).await? {
         Some(inc) => {
-            info!(incident = %inc.id, title = %inc.title, "incident resolved by API");
+            info!(incident = %inc.id, title = ?inc.title, "incident resolved by API");
             Ok(Json(inc).into_response())
         }
         None => {
