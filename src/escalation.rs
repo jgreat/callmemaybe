@@ -111,8 +111,14 @@ async fn page_if_still_due(state: &AppState, id: &str, clock: &impl Clock) -> Re
     if !still_due {
         return Ok(());
     }
-    // A silence may have started while this incident waited for a slot.
-    if state.db.active_silence(now.as_second()).await?.is_some() {
+    // A silence may have started while this incident waited for a slot, or
+    // during the reload: read the clock again so it isn't missed.
+    if state
+        .db
+        .active_silence(clock().as_second())
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
     page(state, &inc, now, clock).await

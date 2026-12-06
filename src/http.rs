@@ -464,10 +464,17 @@ async fn list_silences(State(st): St, Query(q): Query<ListQuery>) -> HttpResult 
 
 /// End a silence now. Paging resumes straight away, unless another silence
 /// is still active.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveSilence {
+    #[serde(default)]
+    by: Option<String>,
+}
+
 async fn remove_silence(
     State(st): St,
     Path(id): Path<String>,
-    body: Option<Json<AckBody>>,
+    body: Option<Json<RemoveSilence>>,
 ) -> HttpResult {
     let Some(by) = silence_by(body.and_then(|Json(b)| b.by)) else {
         return Ok(bad_request(format!(

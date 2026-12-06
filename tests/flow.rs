@@ -1027,6 +1027,16 @@ async fn removing_a_silence_resumes_paging() {
         1
     );
 
+    // A typo in a field name is rejected, and the silence stays.
+    let (status, _) = send(
+        &state,
+        "DELETE",
+        &format!("/api/silences/{id}"),
+        Some("api-secret"),
+        serde_json::json!({ "byy": "alice" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, removed) = send(
         &state,
         "DELETE",
