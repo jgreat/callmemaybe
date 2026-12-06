@@ -56,7 +56,7 @@ escalation:
   # sets its own ack_timeout.
   ack_timeout: 5m
   steps:
-    # - target: oncall              # text first: reply "1 <number>" to acknowledge
+    # - target: oncall              # text first: reply ACK to acknowledge
     #   via: sms
     #   ack_timeout: 2m
     - target: oncall                # whoever is on call now

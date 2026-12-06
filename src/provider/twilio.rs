@@ -407,7 +407,7 @@ mod tests {
     async fn signed_sms_reports_reply() {
         let params = [
             ("From", "+15550000001"),
-            ("Body", "1 42"),
+            ("Body", "ACK 42"),
             ("MessageSid", "SM1"),
         ];
         let r = post(&twilio(), SMS_PATH, &params, true).await;
@@ -416,7 +416,7 @@ mod tests {
             r.event,
             Some(CallbackEvent::Sms(SmsReply {
                 from: "+15550000001".into(),
-                text: "1 42".into()
+                text: "ACK 42".into()
             }))
         );
 

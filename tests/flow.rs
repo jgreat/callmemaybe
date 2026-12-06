@@ -735,7 +735,7 @@ async fn text_step_then_call_with_per_step_timeout() {
     assert_eq!(sent[0].0, ALICE);
     assert!(
         sent[0].1.starts_with("[callmemaybe #1] ")
-            && sent[0].1.ends_with("Reply 1 1 to acknowledge."),
+            && sent[0].1.ends_with("Reply ACK to acknowledge."),
         "{}",
         sent[0].1
     );
@@ -765,7 +765,10 @@ async fn text_reply_with_number_acks() {
     let inc = &state.db.list(true, 10).await.unwrap()[0];
     assert_eq!(inc.number, 1);
 
-    assert_eq!(text_in(&state, BOB, "1 1").await, "Acknowledged #1: Alert0");
+    assert_eq!(
+        text_in(&state, BOB, "ACK 1").await,
+        "Acknowledged #1: Alert0"
+    );
     let inc = state.db.get(&inc.id).await.unwrap().unwrap();
     assert_eq!(inc.status, status::ACKNOWLEDGED);
     assert_eq!(inc.acknowledged_by.as_deref(), Some(BOB));
@@ -774,35 +777,50 @@ async fn text_reply_with_number_acks() {
         text_in(&state, ALICE, "ack #1").await,
         format!("#1 was already acknowledged by {BOB}.")
     );
-    assert_eq!(text_in(&state, ALICE, "1 9").await, "No incident #9.");
+    assert_eq!(text_in(&state, ALICE, "ack 9").await, "No incident #9.");
 }
 
 #[tokio::test]
-async fn bare_text_reply_acks_the_only_incident_paged_to_sender() {
+async fn bare_text_reply_acks_everything_paged_to_sender() {
     let (state, _) = setup().await;
-    fire_alerts(&state, 2).await;
-    // Both incidents call alice.
+    fire_alerts(&state, 3).await;
+    // All three incidents call alice.
     escalation::tick(&state, &at(Timestamp::now()))
         .await
         .unwrap();
 
-    // Two waiting: ask which.
-    assert_eq!(
-        text_in(&state, ALICE, "1").await,
-        "2 incidents paged to you are waiting: #1, #2. Reply 1 <number> to acknowledge one."
-    );
-    // Bob wasn't paged about either.
-    assert!(text_in(&state, BOB, "1")
+    // Bob wasn't paged about any of them.
+    assert!(text_in(&state, BOB, "Ack")
         .await
         .starts_with("Nothing paged to you"));
 
-    text_in(&state, ALICE, "1 1").await;
-    // Only #2 is left, so a bare 1 (to a call, by text) acks it.
-    assert_eq!(text_in(&state, ALICE, "1").await, "Acknowledged #2: Alert1");
+    // alice acks #1 on its own, then the rest (paged by call) with ACK.
+    text_in(&state, ALICE, "ack 1").await;
+    assert_eq!(
+        text_in(&state, ALICE, "ACK").await,
+        "Acknowledged 2 incidents: #2, #3."
+    );
     assert!(state.db.due(i64::MAX).await.unwrap().is_empty());
-    assert!(text_in(&state, ALICE, "1")
+    assert!(text_in(&state, ALICE, "ACK")
         .await
         .starts_with("Nothing paged to you"));
+
+    // With one waiting, the answer names it.
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        alert("firing", "Another"),
+    )
+    .await;
+    escalation::tick(&state, &at(Timestamp::now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        text_in(&state, ALICE, "ACK").await,
+        "Acknowledged #4: Another"
+    );
 }
 
 #[tokio::test]
@@ -810,7 +828,7 @@ async fn text_replies_from_strangers_and_keywords_get_no_answer() {
     let (state, _) = setup().await;
     fire_alerts(&state, 1).await;
     // Not a configured person: ignored, nothing acked.
-    assert_eq!(text_in(&state, "+15559999999", "1 1").await, "");
+    assert_eq!(text_in(&state, "+15559999999", "ack 1").await, "");
     assert_eq!(
         state.db.list(true, 10).await.unwrap()[0].status,
         status::TRIGGERED
@@ -819,7 +837,7 @@ async fn text_replies_from_strangers_and_keywords_get_no_answer() {
     assert_eq!(text_in(&state, ALICE, "STOP").await, "");
     assert!(text_in(&state, ALICE, "on it")
         .await
-        .starts_with("Reply 1 <number>"));
+        .starts_with("Reply ACK to acknowledge"));
 }
 
 #[tokio::test]

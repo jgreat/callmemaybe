@@ -102,7 +102,7 @@ pub mod status {
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Incident {
     pub id: String,
-    /// Short number for SMS replies ("reply 1 42"): one more than the
+    /// Short number for SMS replies ("ACK 42"): one more than the
     /// highest so far, so unique as long as incidents aren't deleted.
     pub number: i64,
     pub group_key: String,

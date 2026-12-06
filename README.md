@@ -28,10 +28,11 @@ Grafana ──webhook──▶ callmemaybe ──REST──▶ Twilio ──☎ 
   set its own `ack_timeout`. After the last step, the whole chain runs again
   `repeat` more times, then paging stops. A call can be acknowledged by text and
   a text by call: both acknowledge the same incident.
-- **Text replies.** A text reads like `[callmemaybe #42] DiskFull ... Reply 1 42
-  to acknowledge.` Replying `1 42` acknowledges #42. A bare `1` works too, if
-  exactly one unacknowledged incident has been paged to you by call or text;
-  otherwise the answer lists them. Only numbers listed under `people` can
+- **Text replies.** A text reads like `[callmemaybe #42] DiskFull ... Reply ACK
+  to acknowledge.` Replying `ACK` (any case) acknowledges every unacknowledged
+  incident that has been paged to you, by call or text, so one reply covers
+  several alerts firing at once. `ACK 42` acknowledges only #42, for example to
+  take over a teammate's incident. Only numbers listed under `people` can
   acknowledge by text. Set `sms: false` on a person who hasn't agreed to texts
   (or replied STOP): `via: sms` steps call them instead, still waiting that
   step's `ack_timeout`.
@@ -102,13 +103,13 @@ keypress to. For calls and text replies to work:
   path. Twilio signs the full URL, and callmemaybe checks the signature
   against `public_url` plus the request path. Rewriting the Host header is fine.
 
-People acknowledge texts by replying `1 <number>`, or just `1` (see [How it
+People acknowledge texts by replying `ACK`, or `ACK <number>` (see [How it
 works](#how-it-works)). Twilio handles STOP, START and HELP itself; someone who
 replies STOP gets no more texts from the number until they reply START. Set
 `sms: false` on that person so `via: sms` steps call them instead.
 
 To test, page yourself with `POST /api/incidents` (see [API](#api)) and press 1,
-or reply `1` to the text. If the log shows `rejected Twilio callback with
+or reply `ACK` to the text. If the log shows `rejected Twilio callback with
 invalid signature`, compare the URL in that warning with the request URL in
 Twilio's logs (Monitor → Logs → Calls, or Messaging). If Twilio can't reach the
 callback, its log shows error 11200.
