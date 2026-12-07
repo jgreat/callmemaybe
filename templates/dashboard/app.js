@@ -15,8 +15,11 @@ const SIGNED_OUT = "/ui/auth/signed-out";
 /** Where to come back to after signing in (sessionStorage). */
 const RETURN_KEY = "callmemaybe.return";
 
-/** The signed-in user (from Google or the proxy), or null if unknown. */
+/** The signed-in user (from Google or the proxy), or null if there's no
+ * sign-in (or /me hasn't answered yet: see meKnown). */
 let me = null;
+/** Whether /me has answered. Until it has, it's asked again on each refresh. */
+let meKnown = false;
 /** The current view's refresh function. */
 let refreshView = null;
 /** Bumped on every navigation, so a slow refresh can't draw over a newer view. */
@@ -111,7 +114,7 @@ function ago(iso) {
 
 /** Name to record acknowledgements and silences under, if the proxy doesn't say. */
 function by() {
-  if (me) return undefined;
+  if (me || !meKnown) return undefined;
   return (localStorage.getItem(BY_KEY) || "").trim() || undefined;
 }
 
@@ -554,14 +557,16 @@ function refresh() {
 async function refreshOnce(gen) {
   const actions = actionsDone;
   try {
+    if (!meKnown) await loadMe();
     const oc = await api("GET", "/oncall");
-    if (gen !== generation) return;
-    const draw = refreshView ? await refreshView(oc) : null;
     if (gen !== generation) return;
     // An action finished meanwhile, so this may be the state from before
     // it (an enabled Acknowledge, say). act() has asked for another refresh.
     if (actions !== actionsDone) return;
+    // Drawn now, so the banner stays right even if the view's request fails.
     banner(oc.silenced);
+    const draw = refreshView ? await refreshView(oc) : null;
+    if (gen !== generation || actions !== actionsDone) return;
     if (draw) {
       // Keep focus on a control that is drawn again.
       const onBody = document.activeElement === document.body;
@@ -581,24 +586,17 @@ async function refreshOnce(gen) {
   }
 }
 
-async function start() {
-  const back = sessionStorage.getItem(RETURN_KEY);
-  sessionStorage.removeItem(RETURN_KEY);
-  if (back && back.startsWith("#/") && (location.hash === "" || location.hash === "#/")) {
-    history.replaceState(null, "", back);
-  }
+/** Ask who is signed in, and show it (with Sign out), or the name box if
+ * there's no sign-in. Throws if /me doesn't answer; refreshes try again. */
+async function loadMe() {
+  const info = await api("GET", "/me");
+  if (meKnown) return;
+  meKnown = true;
+  me = info.user;
   const who = document.getElementById("who");
-  let signOut = false;
-  try {
-    const info = await api("GET", "/me");
-    me = info.user;
-    signOut = info.sign_out;
-  } catch (e) {
-    showError(e);
-  }
   if (me) {
     who.append("Signed in as ", h("strong", {}, me));
-    if (signOut) {
+    if (info.sign_out) {
       const out = h("button", {
         class: "secondary",
         onclick: async () => {
@@ -625,6 +623,19 @@ async function start() {
       onchange: () => localStorage.setItem(BY_KEY, name.value.trim()),
     });
     who.append(h("label", {}, name));
+  }
+}
+
+async function start() {
+  const back = sessionStorage.getItem(RETURN_KEY);
+  sessionStorage.removeItem(RETURN_KEY);
+  if (back && back.startsWith("#/") && (location.hash === "" || location.hash === "#/")) {
+    history.replaceState(null, "", back);
+  }
+  try {
+    await loadMe();
+  } catch (e) {
+    showError(e, { fromRefresh: true });
   }
   window.addEventListener("hashchange", navigate);
   navigate();
