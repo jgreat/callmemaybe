@@ -115,8 +115,13 @@ function by() {
   return (localStorage.getItem(BY_KEY) || "").trim() || undefined;
 }
 
-function showError(err) {
+/** Whether the error shown came from a refresh, which the next good refresh
+ * clears. Other errors (an action that failed) stay until the next action. */
+let refreshFailed = false;
+
+function showError(err, { fromRefresh = false } = {}) {
   const el = document.getElementById("error");
+  refreshFailed = Boolean(err) && fromRefresh;
   if (err) {
     el.textContent = err instanceof Error ? err.message : String(err);
     el.hidden = false;
@@ -570,8 +575,9 @@ async function refreshOnce(gen) {
       restoreFocus(key);
     }
     document.getElementById("updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    if (refreshFailed) showError(null);
   } catch (e) {
-    if (gen === generation) showError(e);
+    if (gen === generation) showError(e, { fromRefresh: true });
   }
 }
 

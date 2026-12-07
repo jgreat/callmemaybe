@@ -74,7 +74,8 @@ table { width: 100%; border-collapse: collapse; background: var(--card); border:
 th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
 tr:last-child td { border-bottom: 0; }
-td.wrap { overflow-wrap: anywhere; min-width: 8rem; }
+.wrap { overflow-wrap: anywhere; }
+td.wrap { min-width: 8rem; }
 .scroll { overflow-x: auto; }
 .status { font-weight: 600; text-transform: capitalize; }
 .status.triggered { color: var(--red); }
