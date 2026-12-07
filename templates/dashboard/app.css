@@ -74,7 +74,8 @@ table { width: 100%; border-collapse: collapse; background: var(--card); border:
 th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
 tr:last-child td { border-bottom: 0; }
-td.wrap { overflow-wrap: anywhere; }
+td.wrap { overflow-wrap: anywhere; min-width: 8rem; }
+.scroll { overflow-x: auto; }
 .status { font-weight: 600; text-transform: capitalize; }
 .status.triggered { color: var(--red); }
 .status.acknowledged { color: var(--amber); }
@@ -89,7 +90,8 @@ input, select, button {
   background: var(--card);
   color: var(--fg);
 }
-input.wide { min-width: 18rem; }
+/* Room for main and card padding, so it fits a phone screen. */
+input.wide { width: 18rem; max-width: calc(100vw - 5rem); }
 button { cursor: pointer; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 button.secondary { background: var(--card); color: var(--fg); border-color: var(--line); }
 button.danger { background: var(--red); border-color: var(--red); color: var(--on-accent); }

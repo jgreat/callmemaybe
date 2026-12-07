@@ -333,7 +333,8 @@ pub fn next_page(esc: &EscalationConfig, inc: &Incident) -> Option<NextPage> {
         attempt: attempt + 1,
         attempts: esc.steps[step].attempts,
         cycle: cycle + 1,
-        cycles: esc.repeat + 1,
+        // `repeat` has no upper limit in the config.
+        cycles: esc.repeat.saturating_add(1),
         at,
     })
 }
@@ -418,5 +419,12 @@ mod tests {
         assert_eq!(next(&inc(t, 2, 0, 1, None)), None);
         assert_eq!(next(&inc(status::ACKNOWLEDGED, 0, 0, 0, None)), None);
         assert_eq!(next(&inc(status::RESOLVED, 0, 0, 0, Some(5))), None);
+        // An absurd `repeat` doesn't overflow.
+        let esc = EscalationConfig {
+            repeat: u32::MAX,
+            ..esc.clone()
+        };
+        let np = next_page(&esc, &inc(t, 2, 0, 7, Some(5))).unwrap();
+        assert_eq!((np.cycle, np.cycles), (9, u32::MAX));
     }
 }

@@ -1340,6 +1340,29 @@ async fn dashboard_api_needs_no_token_but_writes_need_its_header() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     assert!(body.contains(r#""created_by":"carol""#), "{body}");
+
+    // A long user name is kept whole; one too long to be an email is refused.
+    let long = format!("{}@example.com", "a".repeat(254 - "@example.com".len()));
+    let (status, _, body) = raw(
+        &state,
+        "GET",
+        "/ui/api/me",
+        &[("x-forwarded-user", &long)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(&long), "{body}");
+    let longer = format!("a{long}");
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        "/ui/api/me",
+        &[("x-forwarded-user", &longer)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

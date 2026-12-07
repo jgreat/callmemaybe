@@ -136,7 +136,10 @@ async fn dashboard_asset(body: &'static str, content_type: &'static str) -> Resp
 /// something must have it: a cross-site form or a simple request can't set
 /// it, so another site can't use a signed-in browser's session.
 pub const DASHBOARD_HEADER: &str = "x-callmemaybe-dashboard";
-const MAX_USER_CHARS: usize = 100;
+/// The longest user name taken from the proxy's user header: room for any
+/// email address. A longer one is refused, not cut short, so two people
+/// can't be recorded as the same one.
+const MAX_USER_CHARS: usize = 254;
 
 /// The signed-in dashboard user: from Google sign-in, or from
 /// `dashboard.user_header`.
@@ -158,8 +161,8 @@ fn dashboard_user(st: &AppState, headers: &HeaderMap) -> Result<Option<Actor>, (
             .get(h)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(|v| Some(Actor(v.chars().take(MAX_USER_CHARS).collect())))
+            .filter(|v| !v.is_empty() && v.chars().count() <= MAX_USER_CHARS)
+            .map(|v| Some(Actor(v.to_owned())))
             .ok_or(()),
         // Config validation allows this only with `no_sign_in`.
         None => Ok(None),

@@ -176,6 +176,12 @@ async function act(button, fn) {
   await refresh();
 }
 
+/** A table that scrolls sideways on its own on a narrow screen, rather than
+ * making the whole page wider than the screen. */
+function scrollTable(...children) {
+  return h("div", { class: "scroll" }, h("table", {}, ...children));
+}
+
 function statusCell(status) {
   return h("span", { class: `status ${status}` }, status);
 }
@@ -200,7 +206,7 @@ function banner(silenced) {
 
 function incidentTable(list) {
   if (list.length === 0) return h("p", { class: "muted" }, "No incidents.");
-  return h("table", {},
+  return scrollTable(
     h("thead", {}, h("tr", {},
       h("th", {}, "#"), h("th", {}, "Status"), h("th", {}, "Title"),
       h("th", {}, "Opened"), h("th", {}, "Acknowledged by"))),
@@ -368,7 +374,7 @@ function incident(main, id) {
       h("h2", {}, "Pages"),
       calls.length === 0
         ? h("p", { class: "muted" }, "Nobody has been paged yet.")
-        : h("table", {},
+        : scrollTable(
           h("thead", {}, h("tr", {},
             h("th", {}, "Time"), h("th", {}, "Via"), h("th", {}, "Person"),
             h("th", {}, "Phone"), h("th", {}, "Result"))),
@@ -433,7 +439,7 @@ function silences(main) {
       return () => table.replaceChildren(
         h("p", { class: "muted" }, all.checked ? "No silences." : "No active silences."));
     }
-    return () => table.replaceChildren(cutOff(list, LIST_LIMIT), h("table", {},
+    return () => table.replaceChildren(cutOff(list, LIST_LIMIT), scrollTable(
       h("thead", {}, h("tr", {},
         h("th", {}, "State"), h("th", {}, "From"), h("th", {}, "Until"),
         h("th", {}, "Reason"), h("th", {}, "By"), h("th", {}, ""))),
@@ -471,7 +477,7 @@ function schedule(main) {
     const note = truncated
       ? h("p", { class: "muted" }, "The schedule changes too often to list 4 weeks; shown until ", time(to), ".")
       : null;
-    return () => table.replaceChildren(note ?? "", h("table", {},
+    return () => table.replaceChildren(note ?? "", scrollTable(
       h("thead", {}, h("tr", {},
         h("th", {}, "On call"), h("th", {}, "From"), h("th", {}, "Until"), h("th", {}, ""))),
       h("tbody", {}, shifts.map((s, i) => h("tr", {},
