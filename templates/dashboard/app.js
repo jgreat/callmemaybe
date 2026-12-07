@@ -161,6 +161,17 @@ function incidentTable(list) {
       h("td", { class: "wrap" }, inc.acknowledged_by ?? "")))));
 }
 
+/** The most the API returns per list. Open incidents and active silences
+ * are asked for in full up to this; a note says when a list is cut off. */
+const LIST_LIMIT = 500;
+
+/** "Showing the newest N" when `list` filled a request for `limit`. */
+function cutOff(list, limit) {
+  return list.length >= limit
+    ? h("p", { class: "muted" }, `Showing the newest ${limit}. Use the API for older ones.`)
+    : "";
+}
+
 // --- Views -----------------------------------------------------------------
 // Each view draws its fixed parts (forms) once and returns a function that
 // redraws its data, so a refresh doesn't wipe what someone is typing.
@@ -192,7 +203,7 @@ function overview(main) {
     h("h2", {}, "Page now"), h("div", { class: "card" }, form),
   );
   return async (oc) => {
-    const list = await api("GET", "/incidents");
+    const list = await api("GET", `/incidents?limit=${LIST_LIMIT}`);
     people.replaceChildren(
       h("div", { class: "card" },
         h("div", { class: "muted" }, oc.oncall.is_override ? "On call (override)" : "On call"),
@@ -203,7 +214,7 @@ function overview(main) {
         h("div", { class: "big" }, oc.next.name),
         h("div", { class: "muted" }, "next in rotation")),
     );
-    open.replaceChildren(incidentTable(list));
+    open.replaceChildren(cutOff(list, LIST_LIMIT), incidentTable(list));
   };
 }
 
@@ -216,8 +227,8 @@ function incidents(main) {
     table,
   );
   return async () => {
-    const list = await api("GET", all.checked ? "/incidents?all=true" : "/incidents");
-    table.replaceChildren(incidentTable(list));
+    const list = await api("GET", `/incidents?limit=${LIST_LIMIT}${all.checked ? "&all=true" : ""}`);
+    table.replaceChildren(cutOff(list, LIST_LIMIT), incidentTable(list));
   };
 }
 
@@ -226,7 +237,7 @@ function incident(main, id) {
   main.append(h("p", {}, h("a", { href: "#/incidents" }, "← Incidents")), box);
   const path = `/incidents/${encodeURIComponent(id)}`;
   return async (oc) => {
-    const { incident: inc, calls } = await api("GET", path);
+    const { incident: inc, calls, next_page: np } = await api("GET", path);
     const actions = h("div", { class: "actions" });
     if (inc.status === "triggered") {
       const ack = h("button", {
@@ -243,11 +254,15 @@ function incident(main, id) {
       }, "Resolve");
       actions.append(resolve);
     }
-    let next = time(inc.next_action_at);
-    if (inc.status === "triggered" && inc.next_action_at === null) {
-      next = h("span", { class: "muted" }, "none: escalation finished");
-    } else if (inc.status === "triggered" && oc.silenced) {
-      next = h("span", {}, time(inc.next_action_at), " (held by a silence)");
+    // Where escalation goes next, as the server works it out.
+    let escalation = "—";
+    let next = "—";
+    if (np) {
+      escalation = `step ${np.step} of ${np.steps}, attempt ${np.attempt} of ${np.attempts}`
+        + (np.cycles > 1 ? `, round ${np.cycle} of ${np.cycles}` : "");
+      next = oc.silenced ? h("span", {}, time(np.at), " (held by a silence)") : time(np.at);
+    } else if (inc.status === "triggered") {
+      escalation = h("span", { class: "muted" }, "finished: nobody more will be paged");
     }
     box.replaceChildren(
       h("h1", { class: "wrap" }, `#${inc.number} ${inc.title}`),
@@ -260,9 +275,8 @@ function incident(main, id) {
           h("dt", {}, "Acknowledged"), h("dd", {}, time(inc.acknowledged_at),
             inc.acknowledged_by ? ` by ${inc.acknowledged_by}` : ""),
           h("dt", {}, "Resolved"), h("dd", {}, time(inc.resolved_at)),
-          h("dt", {}, "Escalation"),
-          h("dd", {}, `next page is step ${inc.step_index + 1}, attempt ${inc.attempt + 1}, cycle ${inc.cycle + 1}`),
-          h("dt", {}, "Next page"), h("dd", {}, inc.status === "triggered" ? next : "—"),
+          h("dt", {}, "Next page"), h("dd", {}, escalation),
+          h("dt", {}, "Due"), h("dd", {}, next),
         ),
         actions),
       h("h2", {}, "Pages"),
@@ -287,14 +301,17 @@ function silences(main) {
     h("option", { value: "for" }, "For"),
     h("option", { value: "until" }, "Until"));
   const dur = h("input", { placeholder: "2h", pattern: "[0-9]+[smhd]", title: "e.g. 30m, 2h, 1d", required: true, size: 6 });
-  const until = h("input", { type: "datetime-local" });
+  const until = h("input", { type: "datetime-local", disabled: true });
   const untilLabel = h("label", { hidden: true }, "Ends", until);
   const durLabel = h("label", {}, "Duration", dur);
   mode.addEventListener("change", () => {
     const isFor = mode.value === "for";
     durLabel.hidden = !isFor;
     untilLabel.hidden = isFor;
-    dur.required = isFor;
+    // Disabled inputs aren't validated, so a bad hidden value can't block
+    // the form.
+    dur.disabled = !isFor;
+    until.disabled = isFor;
     until.required = !isFor;
   });
   const reason = h("input", { class: "wide", maxlength: 500, placeholder: "db maintenance" });
@@ -325,12 +342,12 @@ function silences(main) {
     table,
   );
   return async () => {
-    const list = await api("GET", all.checked ? "/silences?all=true" : "/silences");
+    const list = await api("GET", `/silences?limit=${LIST_LIMIT}${all.checked ? "&all=true" : ""}`);
     if (list.length === 0) {
       table.replaceChildren(h("p", { class: "muted" }, all.checked ? "No silences." : "No active silences."));
       return;
     }
-    table.replaceChildren(h("table", {},
+    table.replaceChildren(cutOff(list, LIST_LIMIT), h("table", {},
       h("thead", {}, h("tr", {},
         h("th", {}, "State"), h("th", {}, "From"), h("th", {}, "Until"),
         h("th", {}, "Reason"), h("th", {}, "By"), h("th", {}, ""))),
@@ -408,7 +425,31 @@ function navigate() {
   refreshView = null;
 }
 
-async function refresh() {
+/** The refresh in progress, and whether another was asked for meanwhile. */
+let refreshing = null;
+let refreshAgain = false;
+
+/** Refresh one at a time, so an older answer can't draw over a newer one.
+ * Asks that come in meanwhile are folded into one more refresh. */
+function refresh() {
+  if (refreshing) {
+    refreshAgain = true;
+    return refreshing;
+  }
+  refreshing = (async () => {
+    try {
+      do {
+        refreshAgain = false;
+        await refreshOnce();
+      } while (refreshAgain);
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
+}
+
+async function refreshOnce() {
   const gen = generation;
   try {
     const oc = await api("GET", "/oncall");
@@ -446,8 +487,10 @@ async function start() {
           out.disabled = true;
           try {
             await api("POST", "/logout");
-          } finally {
             location.assign(SIGNED_OUT);
+          } catch (e) {
+            showError(`Signing out failed: ${e.message}`);
+            out.disabled = false;
           }
         },
       }, "Sign out");

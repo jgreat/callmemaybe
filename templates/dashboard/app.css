@@ -59,7 +59,7 @@ h2 { font-size: 1.05rem; margin: 1.5rem 0 .5rem; }
 .banner, .error { padding: .6rem 1.25rem; font-weight: 500; }
 .banner { background: var(--banner-bg); color: var(--banner-fg); }
 .banner a { color: inherit; }
-.error { background: var(--red); color: #fff; }
+.error { background: var(--red); color: var(--on-accent); }
 .card {
   background: var(--card);
   border: 1px solid var(--line);

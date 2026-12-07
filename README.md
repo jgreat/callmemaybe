@@ -182,7 +182,7 @@ the API is disabled.
 | GET | `/api/oncall` | who is on call now, until when, the backup, and the active silence (`silenced`, or null) |
 | GET | `/api/schedule[?days=28]` | who is on call from now for the next `days` days (at most 90), overrides applied; `truncated` if the schedule changes too often to list it all |
 | GET | `/api/incidents[?all=true]` | open incidents (or all) |
-| GET | `/api/incidents/{id}` | incident plus its page attempts (`calls`, each with `channel`: `call` or `sms`) |
+| GET | `/api/incidents/{id}` | incident plus its page attempts (`calls`, each with `channel`: `call` or `sms`) and `next_page` (step, attempt and round, counting from 1, and when; null if not triggered or nobody more will be paged) |
 | POST | `/api/incidents` | `{"title": "...", "summary": "..."}`: page now (useful for testing) |
 | POST | `/api/incidents/{id}/ack` | acknowledge (`{"by": "name"}` optional) |
 | POST | `/api/incidents/{id}/resolve` | resolve |

@@ -395,6 +395,16 @@ async fn gives_up_after_last_step() {
     // 2 x alice + 1 x carol, then exhausted (repeat = 0).
     assert_eq!(calls(&provider).len(), 3);
     assert!(state.db.due(i64::MAX).await.unwrap().is_empty());
+    let id = state.db.list(true, 1).await.unwrap()[0].id.clone();
+    let (_, body) = send(
+        &state,
+        "GET",
+        &format!("/api/incidents/{id}"),
+        Some("api-secret"),
+        String::new(),
+    )
+    .await;
+    assert!(body["next_page"].is_null(), "{body}");
 }
 
 #[tokio::test]

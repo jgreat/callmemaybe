@@ -534,6 +534,11 @@ impl Db {
     }
 }
 
+/// Serialize unix seconds as an RFC 3339 time, like the stored timestamps.
+pub fn serialize_ts<S: serde::Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+    ts::serialize(v, s)
+}
+
 fn rfc3339(secs: i64) -> String {
     jiff::Timestamp::from_second(secs)
         .unwrap_or_default()

@@ -625,7 +625,8 @@ async fn get_incident(State(st): St, Path(id): Path<String>) -> HttpResult {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     let calls = st.db.calls_for(&id).await?;
-    Ok(Json(json!({ "incident": inc, "calls": calls })).into_response())
+    let next_page = crate::escalation::next_page(&st.config.escalation, &inc);
+    Ok(Json(json!({ "incident": inc, "calls": calls, "next_page": next_page })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -703,9 +704,13 @@ const MAX_SILENCE: SignedDuration = SignedDuration::from_hours(7 * 24);
 const MAX_REASON_CHARS: usize = 500;
 const MAX_BY_CHARS: usize = 100;
 
-/// Who started or ended a silence: trimmed, `api` if not given. `None` if
-/// it's too long.
-fn silence_by(by: Option<String>) -> Option<String> {
+/// Who started or ended a silence: the signed-in dashboard user if there is
+/// one, else the request's `by` (trimmed, `api` if not given). `None` if the
+/// request's `by` is too long; the signed-in user's name is never refused.
+fn silence_by(actor: Option<Extension<Actor>>, by: Option<String>) -> Option<String> {
+    if let Some(Extension(Actor(user))) = actor {
+        return Some(user);
+    }
     let by = by.as_deref().map(str::trim).filter(|b| !b.is_empty());
     match by {
         Some(b) if b.chars().count() > MAX_BY_CHARS => None,
@@ -792,7 +797,7 @@ async fn create_silence(
             "reason can't be longer than {MAX_REASON_CHARS} characters"
         )));
     }
-    let Some(by) = silence_by(actor.map(|Extension(Actor(u))| u).or(body.by)) else {
+    let Some(by) = silence_by(actor, body.by) else {
         return Ok(bad_request(format!(
             "by can't be longer than {MAX_BY_CHARS} characters"
         )));
@@ -845,10 +850,7 @@ async fn remove_silence(
     actor: Option<Extension<Actor>>,
     body: Option<Json<RemoveSilence>>,
 ) -> HttpResult {
-    let by = actor
-        .map(|Extension(Actor(u))| u)
-        .or_else(|| body.and_then(|Json(b)| b.by));
-    let Some(by) = silence_by(by) else {
+    let Some(by) = silence_by(actor, body.and_then(|Json(b)| b.by)) else {
         return Ok(bad_request(format!(
             "by can't be longer than {MAX_BY_CHARS} characters"
         )));
@@ -874,5 +876,25 @@ async fn remove_silence(
             Ok((StatusCode::CONFLICT, "silence already ended").into_response())
         }
         None => Ok(StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_in_name_is_never_too_long_for_a_silence() {
+        let long = format!("{}@example.com", "a".repeat(150));
+        assert_eq!(
+            silence_by(Some(Extension(Actor(long.clone()))), Some("x".into())),
+            Some(long)
+        );
+        assert_eq!(
+            silence_by(None, Some(" ops ".into())).as_deref(),
+            Some("ops")
+        );
+        assert_eq!(silence_by(None, None).as_deref(), Some("api"));
+        assert!(silence_by(None, Some("x".repeat(101))).is_none());
     }
 }
