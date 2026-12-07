@@ -33,6 +33,10 @@ struct MockProvider {
     /// During the n-th call (counting from 1), acknowledge every other open
     /// incident. 0 means never.
     ack_others_on_call: AtomicUsize,
+    /// During the n-th call (counting from 1), start a one-hour silence at
+    /// `silence_at` (unix seconds). 0 means never.
+    silence_on_call: AtomicUsize,
+    silence_at: AtomicI64,
     /// During the n-th call (counting from 1), request shutdown. 0 means never.
     shutdown_on_call: AtomicUsize,
     /// While a call is "in flight", make call_attempts unwritable.
@@ -66,6 +70,13 @@ impl Provider for MockProvider {
                     st.db.acknowledge(&inc.id, "someone", 0).await.unwrap();
                 }
             }
+        }
+        if self.silence_on_call.load(Ordering::SeqCst) == nth {
+            let t = self.silence_at.load(Ordering::SeqCst);
+            st.db
+                .create_silence(t + 3600, None, "test", t)
+                .await
+                .unwrap();
         }
         if self.shutdown_on_call.load(Ordering::SeqCst) == nth {
             st.shutdown.send_replace(true);
@@ -491,6 +502,50 @@ async fn does_not_call_incident_acked_during_batch() {
     assert_eq!(recorded, max);
     assert_eq!(never_called.len(), 1, "the waiting incident was not called");
     assert_eq!(never_called[0].status, status::ACKNOWLEDGED);
+}
+
+#[tokio::test]
+async fn silence_started_during_batch_holds_waiting_incident() {
+    let (state, provider) = setup().await;
+    let max = escalation::MAX_CONCURRENT_CALLS;
+    // One more than can be paged at once, so the last waits for a slot.
+    fire_alerts(&state, max + 1).await;
+    let t0 = Timestamp::now();
+    // Once every slot is busy, start a silence; calls last long enough that
+    // none finishes first.
+    provider.silence_on_call.store(max, Ordering::SeqCst);
+    provider.silence_at.store(t0.as_second(), Ordering::SeqCst);
+    provider.call_delay_ms.store(100, Ordering::SeqCst);
+    escalation::tick(&state, &at(t0)).await.unwrap();
+
+    // The calls in flight finished and were recorded; the waiting incident
+    // kept its cursor and deadline.
+    assert_eq!(calls(&provider).len(), max);
+    let open = state.db.list(true, 10).await.unwrap();
+    let waiting: Vec<_> = open.iter().filter(|i| i.attempt == 0).collect();
+    assert_eq!(waiting.len(), 1, "the waiting incident was not paged");
+    let held = waiting[0].clone();
+    assert!(held.next_action_at.is_some_and(|t| t <= t0.as_second()));
+    assert!(state.db.calls_for(&held.id).await.unwrap().is_empty());
+
+    // Still held on later ticks, then paged once the silence is removed.
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert_eq!(calls(&provider).len(), max);
+    let id = state
+        .db
+        .active_silence(t0.as_second())
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    state
+        .db
+        .remove_silence(&id, "test", t0.as_second())
+        .await
+        .unwrap();
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert_eq!(calls(&provider).len(), max + 1);
+    assert_eq!(state.db.get(&held.id).await.unwrap().unwrap().attempt, 1);
 }
 
 #[tokio::test]
