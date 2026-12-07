@@ -1,0 +1,105 @@
+:root {
+  --fg: #1d2129;
+  --muted: #646b78;
+  --line: #d9dde3;
+  --bg: #f6f7f9;
+  --card: #fff;
+  --accent: #1f5fbf;
+  --red: #b42318;
+  --amber: #b54708;
+  --green: #067647;
+  --on-accent: #fff;
+  --banner-bg: #b54708;
+  --banner-fg: #fff;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e8eb;
+    --muted: #9aa1ad;
+    --line: #353a43;
+    --bg: #15181d;
+    --card: #1d2127;
+    --accent: #79a7f2;
+    --red: #f97066;
+    --amber: #fdb022;
+    --green: #47cd89;
+    --on-accent: #0d1117;
+    --banner-bg: #fdb022;
+    --banner-fg: #1d2129;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+}
+a { color: var(--accent); }
+header {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  flex-wrap: wrap;
+  padding: .75rem 1.25rem;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+}
+.brand { font-weight: 700; color: var(--fg); text-decoration: none; }
+nav { display: flex; gap: 1rem; }
+nav a { text-decoration: none; color: var(--muted); }
+nav a.active { color: var(--fg); font-weight: 600; }
+.who { margin-left: auto; color: var(--muted); display: flex; gap: .5rem; align-items: center; }
+main { max-width: 64rem; margin: 0 auto; padding: 1.25rem; }
+footer { max-width: 64rem; margin: 0 auto; padding: 0 1.25rem 2rem; color: var(--muted); font-size: .85rem; }
+h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+h2 { font-size: 1.05rem; margin: 1.5rem 0 .5rem; }
+.banner, .error { padding: .6rem 1.25rem; font-weight: 500; }
+.banner { background: var(--banner-bg); color: var(--banner-fg); }
+.banner a { color: inherit; }
+.error { background: var(--red); color: var(--on-accent); }
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 1rem;
+}
+.grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); }
+.big { font-size: 1.4rem; font-weight: 600; }
+.muted { color: var(--muted); }
+table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); }
+tr:last-child td { border-bottom: 0; }
+.wrap { overflow-wrap: anywhere; }
+td.wrap { min-width: 8rem; }
+.scroll { overflow-x: auto; }
+.status { font-weight: 600; text-transform: capitalize; }
+.status.triggered { color: var(--red); }
+.status.acknowledged { color: var(--amber); }
+.status.resolved { color: var(--green); }
+form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; }
+label { display: flex; flex-direction: column; font-size: .85rem; color: var(--muted); gap: .2rem; }
+input, select, button {
+  font: inherit;
+  padding: .35rem .55rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--fg);
+}
+/* Room for main and card padding, so it fits a phone screen. */
+input.wide { width: 18rem; max-width: calc(100vw - 5rem); }
+button { cursor: pointer; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+button.secondary { background: var(--card); color: var(--fg); border-color: var(--line); }
+button.danger { background: var(--red); border-color: var(--red); color: var(--on-accent); }
+button:disabled { opacity: .5; cursor: default; }
+.actions { display: flex; gap: .5rem; flex-wrap: wrap; margin: .75rem 0; }
+.toggle { font-size: .9rem; color: var(--muted); margin: .25rem 0 .5rem; flex-direction: row; gap: .35rem; align-items: center; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem 1rem; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+.summary { white-space: pre-wrap; overflow-wrap: anywhere; }

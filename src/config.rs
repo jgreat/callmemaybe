@@ -25,6 +25,79 @@ pub struct Config {
     /// Public SMS terms, privacy policy and consent form. Not served if unset.
     #[serde(default)]
     pub legal: Option<LegalConfig>,
+    #[serde(default)]
+    pub dashboard: DashboardConfig,
+}
+
+/// The web dashboard at `/ui`. It calls the API at `/ui/api/...` without
+/// the API token, so it needs exactly one way of signing in: `google`, a
+/// proxy in front of `/ui` that sets `user_header` (e.g. oauth2-proxy), or
+/// `no_sign_in` for local testing.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DashboardConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Sign in with Google. Without it, the dashboard does no sign-in itself.
+    #[serde(default)]
+    pub google: Option<GoogleConfig>,
+    /// Request header, set by the authenticating proxy, that names the
+    /// signed-in user (e.g. `X-Forwarded-User`). Used as `by` for
+    /// acknowledgements and silences made in the dashboard. Requests without
+    /// it are refused.
+    #[serde(default)]
+    pub user_header: Option<String>,
+    /// No sign-in at all: anyone who can reach `/ui` can use it. Only for
+    /// local testing.
+    #[serde(default)]
+    pub no_sign_in: bool,
+    /// Base URL people open the dashboard at, if not `server.public_url`
+    /// (e.g. an internal host). Google redirects back to
+    /// `<public_url>/ui/auth/callback`.
+    #[serde(default)]
+    pub public_url: Option<String>,
+}
+
+impl DashboardConfig {
+    /// Base URL of the dashboard, without a trailing slash.
+    pub fn base_url<'a>(&'a self, server: &'a ServerConfig) -> &'a str {
+        self.public_url.as_deref().unwrap_or(&server.public_url)
+    }
+}
+
+/// Google sign-in (OpenID Connect) for the dashboard.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoogleConfig {
+    /// OAuth client ID of a "Web application" client.
+    pub client_id: String,
+    pub client_secret: String,
+    /// Google Workspace domains whose accounts may sign in, e.g.
+    /// `[example.com]`. Personal Gmail accounts are never allowed.
+    pub domains: Vec<String>,
+    /// How long a sign-in lasts.
+    #[serde(
+        default = "default_session_length",
+        deserialize_with = "duration::deserialize"
+    )]
+    pub session_length: Duration,
+    /// Google's endpoints; only changed by tests.
+    #[serde(default = "default_google_auth_url")]
+    pub auth_url: String,
+    #[serde(default = "default_google_token_url")]
+    pub token_url: String,
+}
+
+fn default_session_length() -> Duration {
+    Duration::from_secs(12 * 3600)
+}
+
+fn default_google_auth_url() -> String {
+    "https://accounts.google.com/o/oauth2/v2/auth".into()
+}
+
+fn default_google_token_url() -> String {
+    "https://oauth2.googleapis.com/token".into()
 }
 
 /// Values filled into the pages served at `/legal/...`.
@@ -243,7 +316,81 @@ impl Config {
         // An empty API token (e.g. unset secret) means "API disabled".
         cfg.server.api_token = cfg.server.api_token.take().filter(|t| !t.trim().is_empty());
         cfg.validate()?;
+        cfg.validate_dashboard()?;
         Ok(cfg)
+    }
+
+    fn validate_dashboard(&mut self) -> Result<()> {
+        let d = &mut self.dashboard;
+        if let Some(h) = &d.user_header {
+            if axum::http::HeaderName::from_bytes(h.as_bytes()).is_err() {
+                bail!("dashboard.user_header {h:?} is not a valid header name");
+            }
+        }
+        if let Some(url) = &mut d.public_url {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                bail!("dashboard.public_url must start with http:// or https://");
+            }
+            *url = url.trim_end_matches('/').to_string();
+        }
+        let ways = [d.google.is_some(), d.user_header.is_some(), d.no_sign_in]
+            .iter()
+            .filter(|w| **w)
+            .count();
+        if ways > 1 {
+            bail!("dashboard: set only one of google, user_header and no_sign_in");
+        }
+        if d.enabled && ways == 0 {
+            bail!(
+                "dashboard.enabled needs a way to sign in: dashboard.google, or \
+                 dashboard.user_header behind a proxy that signs people in \
+                 (or no_sign_in: true, only for local testing)"
+            );
+        }
+        let Some(g) = &mut d.google else {
+            return Ok(());
+        };
+        if g.client_id.trim().is_empty() || g.client_secret.trim().is_empty() {
+            bail!("dashboard.google.client_id and client_secret must not be empty");
+        }
+        if g.domains.is_empty() {
+            bail!("dashboard.google.domains must list at least one domain");
+        }
+        for dom in &mut g.domains {
+            *dom = dom.trim().to_ascii_lowercase();
+            let ok = !dom.is_empty()
+                && dom.contains('.')
+                && dom
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if !ok {
+                bail!("dashboard.google.domains: {dom:?} is not a domain like example.com");
+            }
+        }
+        // A session can't be revoked before it expires, so keep it short.
+        if g.session_length < Duration::from_secs(300)
+            || g.session_length > Duration::from_secs(7 * 86400)
+        {
+            bail!("dashboard.google.session_length must be between 5m and 7d");
+        }
+        // https://, or http:// on this machine only.
+        let secure_or_local = secure_or_local;
+        // The client secret and code go to token_url, and the ID token's
+        // signature isn't checked because it comes back over that TLS
+        // connection.
+        for (name, url) in [("auth_url", &g.auth_url), ("token_url", &g.token_url)] {
+            if !secure_or_local(url) {
+                bail!("dashboard.google.{name} must be an https:// URL");
+            }
+        }
+        let base = d.public_url.as_deref().unwrap_or(&self.server.public_url);
+        if !secure_or_local(base) {
+            bail!(
+                "dashboard.google needs an https:// dashboard URL (dashboard.public_url or \
+                 server.public_url), except for localhost"
+            );
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -427,6 +574,31 @@ fn expand_env(input: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Whether `url` is `https://`, or `http://` to this machine only. Rejects
+/// a username or password in the URL, which could hide the real host
+/// (`http://localhost:x@example.net/`).
+fn secure_or_local(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" => !host.is_empty(),
+        "http" => matches!(
+            host.to_ascii_lowercase().as_str(),
+            "localhost" | "127.0.0.1" | "::1"
+        ),
+        _ => false,
+    }
+}
+
 /// Upper bound for configured durations, so the scheduling math (seconds
 /// added to timestamps) can't overflow.
 const MAX_DURATION: Duration = Duration::from_secs(365 * 86400);
@@ -471,7 +643,7 @@ pub(crate) mod duration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub const SAMPLE: &str = r#"
@@ -631,6 +803,64 @@ escalation:
         ))
         .unwrap_err();
         assert!(format!("{err:#}").contains("fractional seconds"));
+    }
+
+    #[test]
+    fn checks_secure_or_local_urls() {
+        for ok in [
+            "https://oauth2.googleapis.com/token",
+            "https://example.com",
+            "http://localhost",
+            "http://localhost:8080/ui",
+            "http://127.0.0.1:9/token",
+            "http://[::1]:8080",
+        ] {
+            assert!(secure_or_local(ok), "{ok}");
+        }
+        for bad in [
+            "http://example.com/token",
+            "http://localhost:x@evil.example/token",
+            "https://user:pw@example.com/",
+            "http://localhost.evil.example/",
+            "ftp://localhost/",
+            "localhost:8080",
+            "https://",
+        ] {
+            assert!(!secure_or_local(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn validates_dashboard_user_header() {
+        let with = |extra: &str| Config::parse(&format!("{SAMPLE}{extra}\n"));
+        let cfg = with("dashboard: { enabled: true, user_header: X-Forwarded-User }").unwrap();
+        assert!(cfg.dashboard.enabled);
+        assert!(!Config::parse(SAMPLE).unwrap().dashboard.enabled);
+        // A way to sign in is required, and only one.
+        assert!(with("dashboard: { enabled: true }").is_err());
+        assert!(with("dashboard: { enabled: true, no_sign_in: true }").is_ok());
+        assert!(
+            with("dashboard: { enabled: true, no_sign_in: true, user_header: X-User }").is_err()
+        );
+        // Google sign-in: https only (but localhost), sessions at most 7d.
+        let google = |extra: &str| {
+            with(&format!(
+                "dashboard: {{ enabled: true, {extra} google: {{ client_id: c, client_secret: s, domains: [example.com] }} }}"
+            ))
+        };
+        assert!(google("").is_ok());
+        assert!(google("public_url: \"http://oncall.example.com\",").is_err());
+        assert!(google("public_url: \"http://localhost:8080\",").is_ok());
+        assert!(with(
+            "dashboard: { enabled: true, google: { client_id: c, client_secret: s, domains: [example.com], token_url: \"http://oauth2.example.com/token\" } }"
+        )
+        .is_err());
+        assert!(with(
+            "dashboard: { enabled: true, google: { client_id: c, client_secret: s, domains: [example.com], session_length: 8d } }"
+        )
+        .is_err());
+        assert!(with("dashboard: { enabled: true, user_header: \"X Forwarded\" }").is_err());
+        assert!(with("dashboard: { enabled: true, token: x }").is_err());
     }
 
     #[test]

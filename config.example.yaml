@@ -23,6 +23,23 @@ database:
 #   organization: Example Corp
 #   support_email: oncall@example.com
 
+# Web dashboard at /ui. It calls the API at /ui/api without the API token, so
+# people must sign in: with Google, or through a proxy in front of /ui.
+# dashboard:
+#   enabled: true
+#   # public_url: https://oncall.internal.example.com   # if not server.public_url
+#   # Sign in with Google. Create an OAuth client ("Web application") with the
+#   # redirect URI <public_url>/ui/auth/callback.
+#   google:
+#     client_id: 1234567890-abc.apps.googleusercontent.com
+#     client_secret: "${GOOGLE_CLIENT_SECRET}"
+#     domains: [example.com]   # Google Workspace domains allowed to sign in
+#     # session_length: 12h
+#   # Or, behind a proxy that signs people in (e.g. oauth2-proxy), instead of
+#   # google: the header it sets to the signed-in user, recorded as who
+#   # acknowledged an incident or started a silence.
+#   # user_header: X-Forwarded-User
+
 # For a dry run that places no calls, use `provider: { type: log }` instead;
 # it takes no other fields (except sms), so drop the Twilio ones below.
 provider:

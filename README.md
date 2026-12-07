@@ -180,8 +180,9 @@ the API is disabled.
 | Method | Path | |
 |---|---|---|
 | GET | `/api/oncall` | who is on call now, until when, the backup, and the active silence (`silenced`, or null) |
+| GET | `/api/schedule[?days=28]` | who is on call from now for the next `days` days (at most 90), overrides applied; `truncated` if the schedule changes too often to list it all |
 | GET | `/api/incidents[?all=true]` | open incidents (or all) |
-| GET | `/api/incidents/{id}` | incident plus its page attempts (`calls`, each with `channel`: `call` or `sms`) |
+| GET | `/api/incidents/{id}` | incident plus its page attempts (`calls`, each with `channel`: `call` or `sms`) and `next_page` (step, attempt and round, counting from 1, and when; null if not triggered or nobody more will be paged) |
 | POST | `/api/incidents` | `{"title": "...", "summary": "..."}`: page now (useful for testing) |
 | POST | `/api/incidents/{id}/ack` | acknowledge (`{"by": "name"}` optional) |
 | POST | `/api/incidents/{id}/resolve` | resolve |
@@ -220,6 +221,93 @@ removing and the end of a silence are logged.
 Silences apply to all paging. To stop one alert from reaching callmemaybe at
 all, use a silence in Grafana instead.
 
+## Dashboard
+
+A web dashboard at `/ui` shows who is on call, open and past incidents with
+their pages, silences, and the schedule for the next 4 weeks. From it you can
+acknowledge and resolve incidents, page whoever is on call, and start or end
+silences. It refreshes every 15 seconds. People, the rotation and escalation
+are still set in the config file.
+
+The dashboard calls the same API at `/ui/api/...`, **without the API token**,
+so people have to sign in some other way: with Google, or through a proxy in
+front of `/ui`. It's off by default, and turning it on needs one of the two.
+
+### Sign in with Google
+
+The app signs people in with their Google Workspace account and lets in
+anyone with a verified email at one of `domains`. Personal Gmail accounts are
+never let in. The Workspace's primary domain must be listed, plus any alias
+domains people sign in with.
+
+1. In the [Google Cloud console](https://console.cloud.google.com/apis/credentials),
+   create an **OAuth client ID** of type **Web application**. If asked to set up
+   the consent screen first, choose **Internal**, so only your Workspace
+   accounts can use it.
+2. Add the authorized redirect URI `<public_url>/ui/auth/callback`, for example
+   `https://callmemaybe.example.com/ui/auth/callback`. `public_url` is
+   `dashboard.public_url` if set, otherwise `server.public_url`. For local
+   testing, add `http://localhost:8080/ui/auth/callback` too.
+3. Configure it:
+
+```yaml
+dashboard:
+  enabled: true
+  # public_url: https://oncall.internal.example.com   # if not server.public_url
+  google:
+    client_id: 1234567890-abc.apps.googleusercontent.com
+    client_secret: "${GOOGLE_CLIENT_SECRET}"
+    domains: [example.com]
+    # session_length: 12h   # 5m to 7d
+```
+
+The dashboard URL must be `https://`, except on localhost.
+
+Signing in sets a session cookie for `/ui`, signed with a key the app makes
+at startup, so a restart signs everyone out. A session can't be ended early
+from the server: signing out clears it from that browser, but a copied cookie,
+or the session of someone just removed from your Workspace, works until
+`session_length` runs out. Restart the app to end every session at once. The signed-in email is recorded
+as who acknowledged an incident or started or ended a silence. Sign-ins,
+refusals and sign-outs are logged.
+
+### Behind a proxy
+
+Without `google`, the app does no sign-in itself. Put a proxy that signs
+people in in front of `/ui`, such as
+[oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/) through your
+ingress controller, and name the header it sets to the signed-in user
+(required):
+
+```yaml
+dashboard:
+  enabled: true
+  user_header: X-Auth-Request-User
+```
+
+Requests without the header are refused, so a request that skipped the proxy
+by mistake gets a 401. Only `/ui/api` reads `user_header`; `/api` ignores it.
+Make sure the proxy replaces the header rather than passing on one sent by the
+browser. Anything that can reach the app's port directly, rather than through
+the proxy, can still set the header itself, so keep the Service internal (and
+consider a NetworkPolicy).
+
+The dashboard won't start without one of `google` or `user_header`. For local
+testing only, `no_sign_in: true` turns sign-in off: the dashboard then asks for
+a name to record, and the app logs a warning at startup. It also only answers
+requests addressed to localhost or the dashboard's own host, so a website you
+visit can't reach a local dashboard by pointing its own name at 127.0.0.1.
+
+### Security
+
+Requests that change something must carry an `X-Callmemaybe-Dashboard`
+header, which the dashboard sends, so another website can't make a signed-in
+browser act on it. The pages allow no inline script or framing, and alert text
+from Grafana is always shown as text.
+
+In Kubernetes, route `/ui` with `ingress.dashboard` (see
+[Deploying](#deploying-kubernetes)).
+
 ## Development
 
 The easiest setup is the dev container ([.devcontainer/](.devcontainer/)). Open
@@ -230,6 +318,7 @@ rustfmt, rust-analyzer, helm, kubectl, and the host's Docker.
 ```sh
 cargo test
 cargo run -- .devcontainer/config.dev.yaml   # log provider, no real calls
+# Dashboard (enabled in the dev config): http://localhost:8080/ui
 
 # Simulate Grafana firing an alert:
 curl -X POST localhost:8080/webhook/grafana \
@@ -326,7 +415,7 @@ become environment variables for `${VAR}` substitution. The Deployment is pinned
 to one replica with the `Recreate` strategy because SQLite and the escalation
 loop are single-instance.
 
-The chart has two ingresses, each with its own `enabled`, `className`,
+The chart has three ingresses, each with its own `enabled`, `className`,
 `annotations`, `host` and `tls`:
 
 - `ingress.webhooks` routes `/webhook` (Grafana), `/callbacks` (the voice
@@ -334,5 +423,10 @@ The chart has two ingresses, each with its own `enabled`, `className`,
   internet, and `config.server.public_url` must point at its host.
 - `ingress.api` routes `/api`. It can use a different host or ingress class to
   keep the API internal.
+- `ingress.dashboard` routes `/ui`, the [dashboard](#dashboard). It also needs
+  `config.dashboard.enabled`. With `config.dashboard.google` the app signs
+  people in itself; put `GOOGLE_CLIENT_SECRET` in the Secret. Without it, add
+  your ingress controller's authentication annotations (for ingress-nginx with
+  oauth2-proxy, `auth-url`, `auth-signin` and `auth-response-headers`).
 
 Nothing else, such as `/healthz`, is routed.

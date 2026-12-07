@@ -29,6 +29,19 @@ pub struct OnCall {
     pub is_override: bool,
 }
 
+/// A stretch of time one person is on call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shift {
+    pub person: String,
+    pub start: Timestamp,
+    pub end: Timestamp,
+    pub is_override: bool,
+}
+
+/// How many schedule changes [`Schedule::shifts`] steps through, so a very
+/// short `shift_length` can't make one request walk millions of shifts.
+const MAX_CHANGES: usize = 1000;
+
 impl Schedule {
     /// Assumes `cfg` has been validated (all referenced people exist).
     pub fn new(cfg: &Config) -> Self {
@@ -114,6 +127,38 @@ impl Schedule {
             .unwrap_or_else(|| self.member(slot + 1))
     }
 
+    /// Who is on call from `from` until `to`, in order. Back-to-back
+    /// stretches for the same person, both from the rotation or both from
+    /// overrides, are merged. Stops early, before `to`, after
+    /// [`MAX_CHANGES`] schedule changes.
+    pub fn shifts(&self, from: Timestamp, to: Timestamp) -> Vec<Shift> {
+        let mut out: Vec<Shift> = Vec::new();
+        let mut at = from;
+        for _ in 0..MAX_CHANGES {
+            if at >= to {
+                break;
+            }
+            let oc = self.oncall_at(at);
+            // `until` is always after `at`, so this moves forward.
+            let end = oc.until.min(to);
+            match out.last_mut() {
+                Some(last)
+                    if last.person == oc.person.name && last.is_override == oc.is_override =>
+                {
+                    last.end = end
+                }
+                _ => out.push(Shift {
+                    person: oc.person.name,
+                    start: at,
+                    end,
+                    is_override: oc.is_override,
+                }),
+            }
+            at = end;
+        }
+        out
+    }
+
     pub fn resolve(&self, target: &Target, at: Timestamp) -> Person {
         match target {
             Target::OnCall => self.oncall_at(at).person,
@@ -180,6 +225,43 @@ escalation:
         assert_eq!(
             s.oncall_at(t("2026-01-07T00:00:00Z")).until,
             t("2026-01-12T09:00:00-06:00")
+        );
+    }
+
+    #[test]
+    fn lists_shifts_with_overrides() {
+        let s = Schedule::new(&cfg(r#"overrides:
+  - { person: carol, start: 2026-01-14T00:00:00Z, end: 2026-01-15T00:00:00Z }"#));
+        let shift = |person: &str, start: &str, end: &str, is_override: bool| Shift {
+            person: person.into(),
+            start: t(start),
+            end: t(end),
+            is_override,
+        };
+        assert_eq!(
+            s.shifts(t("2026-01-10T00:00:00Z"), t("2026-01-20T00:00:00Z")),
+            [
+                shift(
+                    "alice",
+                    "2026-01-10T00:00:00Z",
+                    "2026-01-12T15:00:00Z",
+                    false
+                ),
+                shift("bob", "2026-01-12T15:00:00Z", "2026-01-14T00:00:00Z", false),
+                shift(
+                    "carol",
+                    "2026-01-14T00:00:00Z",
+                    "2026-01-15T00:00:00Z",
+                    true
+                ),
+                shift("bob", "2026-01-15T00:00:00Z", "2026-01-19T15:00:00Z", false),
+                shift(
+                    "carol",
+                    "2026-01-19T15:00:00Z",
+                    "2026-01-20T00:00:00Z",
+                    false
+                ),
+            ]
         );
     }
 

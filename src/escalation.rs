@@ -25,8 +25,10 @@ use futures_util::{stream, StreamExt};
 use jiff::{SignedDuration, Timestamp};
 use tracing::{error, info, warn};
 
+use serde::Serialize;
+
 use crate::{
-    config::Channel,
+    config::{Channel, EscalationConfig},
     db::{status, Cursor, Incident, NewCall},
     provider::{CallRequest, SmsRequest},
     sms,
@@ -293,6 +295,50 @@ async fn silenced(state: &AppState, now: i64) -> Result<bool> {
     Ok(seen.is_some())
 }
 
+/// Where an incident's next page is, counting from 1, for people to read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NextPage {
+    pub step: usize,
+    pub steps: usize,
+    pub attempt: u32,
+    pub attempts: u32,
+    pub cycle: u32,
+    pub cycles: u32,
+    #[serde(serialize_with = "crate::db::serialize_ts")]
+    pub at: i64,
+}
+
+/// The incident's next page, the way [`page`] will work it out: `None` if
+/// it isn't triggered or nobody more will be paged.
+pub fn next_page(esc: &EscalationConfig, inc: &Incident) -> Option<NextPage> {
+    if inc.status != status::TRIGGERED {
+        return None;
+    }
+    let at = inc.next_action_at?;
+    let (mut step, mut attempt, mut cycle) = (
+        inc.step_index as usize,
+        inc.attempt as u32,
+        inc.cycle as u32,
+    );
+    // Past the last step: the chain starts again, or escalation ends.
+    if step >= esc.steps.len() {
+        if cycle >= esc.repeat {
+            return None;
+        }
+        (step, attempt, cycle) = (0, 0, cycle + 1);
+    }
+    Some(NextPage {
+        step: step + 1,
+        steps: esc.steps.len(),
+        attempt: attempt + 1,
+        attempts: esc.steps[step].attempts,
+        cycle: cycle + 1,
+        // `repeat` has no upper limit in the config.
+        cycles: esc.repeat.saturating_add(1),
+        at,
+    })
+}
+
 /// Retry saving calls whose earlier save failed.
 async fn retry_pending_saves(state: &AppState) {
     let pending: Vec<(NewCall, Cursor)> = state
@@ -318,5 +364,67 @@ async fn retry_pending_saves(state: &AppState) {
                 "call record still not saved; incident stays paused"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn esc() -> EscalationConfig {
+        Config::parse(&crate::config::tests::SAMPLE.replace(
+            "    - { target: oncall, attempts: 2 }\n    - { target: next }\n    - { target: alice }\n",
+            "    - { target: oncall, attempts: 2 }\n    - { target: next }\n  repeat: 1\n",
+        ))
+        .unwrap()
+        .escalation
+    }
+
+    fn inc(status: &str, step: i64, attempt: i64, cycle: i64, at: Option<i64>) -> Incident {
+        Incident {
+            id: "i".into(),
+            number: 1,
+            group_key: "g".into(),
+            status: status.into(),
+            title: "t".into(),
+            summary: "s".into(),
+            created_at: 0,
+            updated_at: 0,
+            acknowledged_at: None,
+            acknowledged_by: None,
+            resolved_at: None,
+            step_index: step,
+            attempt,
+            cycle,
+            next_action_at: at,
+        }
+    }
+
+    #[test]
+    fn next_page_is_where_paging_will_go() {
+        let esc = esc();
+        assert_eq!(esc.repeat, 1, "test config");
+        let next = |i: &Incident| {
+            next_page(&esc, i).map(|n| (n.step, n.steps, n.attempt, n.attempts, n.cycle, n.cycles))
+        };
+        let t = status::TRIGGERED;
+        assert_eq!(next(&inc(t, 0, 0, 0, Some(5))), Some((1, 2, 1, 2, 1, 2)));
+        assert_eq!(next(&inc(t, 0, 1, 0, Some(5))), Some((1, 2, 2, 2, 1, 2)));
+        assert_eq!(next(&inc(t, 1, 0, 0, Some(5))), Some((2, 2, 1, 1, 1, 2)));
+        // Past the last step: the chain starts again...
+        assert_eq!(next(&inc(t, 2, 0, 0, Some(5))), Some((1, 2, 1, 2, 2, 2)));
+        // ...or, on the last round, nobody more is paged.
+        assert_eq!(next(&inc(t, 2, 0, 1, Some(5))), None);
+        assert_eq!(next(&inc(t, 2, 0, 1, None)), None);
+        assert_eq!(next(&inc(status::ACKNOWLEDGED, 0, 0, 0, None)), None);
+        assert_eq!(next(&inc(status::RESOLVED, 0, 0, 0, Some(5))), None);
+        // An absurd `repeat` doesn't overflow.
+        let esc = EscalationConfig {
+            repeat: u32::MAX,
+            ..esc.clone()
+        };
+        let np = next_page(&esc, &inc(t, 2, 0, 7, Some(5))).unwrap();
+        assert_eq!((np.cycle, np.cycles), (9, u32::MAX));
     }
 }

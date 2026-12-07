@@ -50,6 +50,11 @@ async fn main() -> Result<()> {
         );
     }
 
+    let dash = &state.config.dashboard;
+    if dash.enabled && dash.no_sign_in {
+        warn!("dashboard.no_sign_in is set: anyone who can reach /ui can use it");
+    }
+
     let escalation = tokio::spawn(escalation::run(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(&listen)
