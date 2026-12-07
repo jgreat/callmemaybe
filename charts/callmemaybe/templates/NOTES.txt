@@ -20,3 +20,18 @@ The API has no ingress (ingress.api.enabled=false). Reach it with:
 Test a page end to end:
   curl -X POST -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
     -d '{"title":"Test page"}' {{ $apiURL }}/api/incidents
+{{- if .Values.ingress.dashboard.enabled }}
+{{- if not (dig "dashboard" "enabled" false .Values.config) }}
+
+WARNING: ingress.dashboard is enabled but config.dashboard.enabled is not, so /ui returns 404.
+{{- end }}
+{{- if dig "dashboard" "no_sign_in" false .Values.config }}
+
+WARNING: config.dashboard.no_sign_in is set: anyone who can reach /ui can use the dashboard.
+{{- else if not (dig "dashboard" "google" false .Values.config) }}
+
+The dashboard relies on a sign-in proxy (config.dashboard.user_header): make sure
+ingress.dashboard has your controller's authentication annotations, and that the
+proxy replaces the user header. Anything reaching the app directly can set it.
+{{- end }}
+{{- end }}

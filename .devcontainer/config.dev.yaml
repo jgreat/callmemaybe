@@ -25,6 +25,12 @@ rotation:
 
 overrides: []
 
+# Dashboard at http://localhost:8080/ui. No sign-in locally; a real
+# deployment uses dashboard.google or a signing-in proxy (see README).
+dashboard:
+  enabled: true
+  no_sign_in: true
+
 escalation:
   ack_timeout: 1m
   steps:

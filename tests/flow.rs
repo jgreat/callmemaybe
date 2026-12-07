@@ -1206,3 +1206,492 @@ async fn rejects_bad_silences() {
     let until = (Timestamp::now() + SignedDuration::from_hours(2)).to_string();
     silence(&state, serde_json::json!({ "until": until })).await;
 }
+
+// --- Dashboard --------------------------------------------------------------
+
+const DASHBOARD: &str = "dashboard: { enabled: true, user_header: X-Forwarded-User }\n";
+
+/// A request with arbitrary headers; returns status, headers and body.
+async fn raw(
+    state: &Arc<AppState>,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = router(state.clone())
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+const JSON: (&str, &str) = ("content-type", "application/json");
+const UI: (&str, &str) = ("x-callmemaybe-dashboard", "1");
+
+#[tokio::test]
+async fn dashboard_is_off_by_default() {
+    let (state, _) = setup().await;
+    for uri in ["/ui", "/ui/app.js", "/ui/api/oncall"] {
+        let (status, _, _) = raw(&state, "GET", uri, &[], "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_serves_locked_down_pages() {
+    let (state, _) = setup_with(&format!(
+        "{CONFIG}dashboard: {{ enabled: true, no_sign_in: true }}\n"
+    ))
+    .await;
+    // With no_sign_in, a request must say which host it's for.
+    let (status, _, _) = raw(&state, "GET", "/ui/", &[], "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = raw(&state, "GET", "http://localhost:8080/ui/", &[], "").await;
+    assert_eq!(status, StatusCode::OK, "HTTP/2-style authority in the URI");
+    for (uri, kind) in [
+        ("/ui", "text/html"),
+        ("/ui/", "text/html"),
+        ("/ui/app.js", "text/javascript"),
+        ("/ui/app.css", "text/css"),
+    ] {
+        let (status, headers, body) = raw(&state, "GET", uri, &[("host", "localhost")], "").await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(!body.is_empty());
+        assert!(headers["content-type"].to_str().unwrap().starts_with(kind));
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(!csp.contains("unsafe"), "{csp}");
+        assert_eq!(headers["x-frame-options"], "DENY");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_api_needs_no_token_but_writes_need_its_header() {
+    let (state, provider) = setup_with(&format!("{CONFIG}{DASHBOARD}")).await;
+    let user = ("x-forwarded-user", "carol");
+    // Without the proxy's user header (e.g. straight to the pod), refused.
+    for uri in ["/ui/", "/ui/api/oncall"] {
+        let (status, _, _) = raw(&state, "GET", uri, &[], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        let (status, _, _) = raw(&state, "GET", uri, &[("x-forwarded-user", " ")], "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+    }
+    let (status, _, body) = raw(&state, "GET", "/ui/api/oncall", &[user], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("alice"));
+
+    // Without the dashboard header, a write is refused (another site could
+    // send this from a signed-in browser).
+    let page = r#"{"title": "Test page"}"#;
+    let (status, _, _) = raw(&state, "POST", "/ui/api/incidents", &[JSON, user], page).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(state.db.list(true, 10).await.unwrap().is_empty());
+    let (status, _, body) = raw(&state, "POST", "/ui/api/incidents", &[JSON, UI, user], page).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    escalation::tick(&state, &at(Timestamp::now()))
+        .await
+        .unwrap();
+    assert_eq!(calls(&provider).len(), 1);
+
+    // The proxy's user header names who acknowledged, over any `by`.
+    let (_, _, body) = raw(&state, "GET", "/ui/api/me", &[user], "").await;
+    assert_eq!(body, r#"{"sign_out":false,"user":"carol"}"#);
+    let (status, _, _) = raw(
+        &state,
+        "POST",
+        &format!("/ui/api/incidents/{id}/ack"),
+        &[JSON, UI, user],
+        r#"{"by": "mallory"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    assert_eq!(inc.acknowledged_by.as_deref(), Some("carol"));
+
+    let (status, _, body) = raw(
+        &state,
+        "POST",
+        "/ui/api/silences",
+        &[JSON, UI, user],
+        r#"{"for": "1h"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(body.contains(r#""created_by":"carol""#), "{body}");
+}
+
+#[tokio::test]
+async fn token_api_ignores_the_dashboard_user_header() {
+    let (state, _) = setup_with(&format!("{CONFIG}{DASHBOARD}")).await;
+    let (_, inc) = send(
+        &state,
+        "POST",
+        "/api/incidents",
+        Some("api-secret"),
+        r#"{"title": "t"}"#.into(),
+    )
+    .await;
+    let id = inc["id"].as_str().unwrap();
+    let (status, _, _) = raw(
+        &state,
+        "POST",
+        &format!("/api/incidents/{id}/ack"),
+        &[
+            JSON,
+            ("authorization", "Bearer api-secret"),
+            ("x-forwarded-user", "carol"),
+        ],
+        r#"{"by": "ops"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let inc = state.db.get(id).await.unwrap().unwrap();
+    assert_eq!(inc.acknowledged_by.as_deref(), Some("ops"));
+    // And the dashboard's API isn't reachable with the token alone when the
+    // dashboard is off.
+    let (state, _) = setup().await;
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        "/ui/api/oncall",
+        &[("authorization", "Bearer api-secret")],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn api_lists_upcoming_shifts() {
+    let (state, _) = setup().await;
+    let (status, body) = send(
+        &state,
+        "GET",
+        "/api/schedule?days=7",
+        Some("api-secret"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Alice is pinned on call by an override for the whole test config.
+    let shifts = body["shifts"].as_array().unwrap();
+    assert_eq!(shifts.len(), 1);
+    assert_eq!(shifts[0]["person"], "alice");
+    assert_eq!(shifts[0]["is_override"], true);
+    assert_eq!(shifts[0]["start"], body["from"]);
+    assert_eq!(shifts[0]["end"], body["to"]);
+}
+
+// --- Google sign-in ----------------------------------------------------------
+
+/// Forms the fake token endpoint was sent.
+type Forms = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+/// A stand-in for Google's token endpoint. Answers every code with an ID
+/// token holding `claims` (unsigned; the app trusts the TLS connection) and
+/// records each form it was sent.
+async fn fake_google(claims: Arc<Mutex<serde_json::Value>>, forms: Forms) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    let app = axum::Router::new().route(
+        "/token",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let claims = claims.clone();
+            let forms = forms.clone();
+            async move {
+                forms
+                    .lock()
+                    .unwrap()
+                    .push(serde_urlencoded::from_bytes(&body).unwrap());
+                let payload = B64.encode(claims.lock().unwrap().to_string());
+                axum::Json(serde_json::json!({ "id_token": format!("e30.{payload}.sig") }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+fn set_cookies(headers: &axum::http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect()
+}
+
+/// `name=value` of the cookie `name` among `set`.
+fn cookie_pair(set: &[String], name: &str) -> String {
+    set.iter()
+        .find(|c| c.starts_with(&format!("{name}=")))
+        .unwrap_or_else(|| panic!("no {name} cookie in {set:?}"))
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn google_sign_in_guards_the_dashboard() {
+    use sha2::{Digest, Sha256};
+    let claims = Arc::new(Mutex::new(serde_json::Value::Null));
+    let forms = Arc::new(Mutex::new(Vec::new()));
+    let google = fake_google(claims.clone(), forms.clone()).await;
+    let config = format!(
+        "{CONFIG}dashboard:\n  enabled: true\n  google:\n    client_id: cid\n    client_secret: csecret\n    domains: [example.com]\n    token_url: {google}/token\n"
+    );
+    let (state, _) = setup_with(&config).await;
+
+    // Not signed in: the page (no data in it) loads, and its script is sent
+    // to sign in by the API's answer.
+    let (status, _, _) = raw(&state, "GET", "/ui/", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, _) = raw(&state, "GET", "/ui/api/oncall", &[], "").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(headers["x-callmemaybe-sign-in"], "/ui/auth/login");
+    // The script and styles aren't secret.
+    let (status, _, _) = raw(&state, "GET", "/ui/app.js", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Sign in: off to Google, with state, nonce and a PKCE challenge.
+    let sign_in = |claim_overrides: serde_json::Value| {
+        let state = state.clone();
+        let claims = claims.clone();
+        async move {
+            let (status, headers, _) = raw(&state, "GET", "/ui/auth/login", &[], "").await;
+            assert_eq!(status, StatusCode::FOUND);
+            let location = headers["location"].to_str().unwrap().to_string();
+            let query: Vec<(String, String)> =
+                serde_urlencoded::from_str(location.split_once('?').unwrap().1).unwrap();
+            let get = |k: &str| query.iter().find(|(f, _)| f == k).unwrap().1.clone();
+            let login_cookie = cookie_pair(&set_cookies(&headers), "cmm_login");
+            let mut c = serde_json::json!({
+                "iss": "https://accounts.google.com",
+                "aud": "cid",
+                "exp": Timestamp::now().as_second() + 3600,
+                "nonce": get("nonce"),
+                "email": "alice@example.com",
+                "email_verified": true,
+                "hd": "example.com",
+            });
+            for (k, v) in claim_overrides.as_object().unwrap() {
+                c[k] = v.clone();
+            }
+            *claims.lock().unwrap() = c;
+            (get("state"), get("code_challenge"), login_cookie)
+        }
+    };
+
+    let (st, challenge, login_cookie) = sign_in(serde_json::json!({})).await;
+    let callback = format!("/ui/auth/callback?code=c1&state={st}");
+    let (status, headers, _) =
+        raw(&state, "GET", &callback, &[("cookie", &login_cookie)], "").await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(headers["location"], "/ui/");
+    let set = set_cookies(&headers);
+    let session = cookie_pair(&set, "cmm_session");
+    assert!(set
+        .iter()
+        .any(|c| c.starts_with("cmm_login=;") && c.contains("Max-Age=0")));
+    // The app sent the code, its secret and the PKCE verifier to Google.
+    let form = forms.lock().unwrap()[0].clone();
+    let field = |k: &str| form.iter().find(|(f, _)| f == k).unwrap().1.clone();
+    assert_eq!(field("code"), "c1");
+    assert_eq!(field("client_secret"), "csecret");
+    assert_eq!(
+        field("redirect_uri"),
+        "https://pager.example.com/ui/auth/callback"
+    );
+    let verifier = field("code_verifier");
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    assert_eq!(B64.encode(Sha256::digest(verifier.as_bytes())), challenge);
+
+    // Signed in: the dashboard works and records who acted.
+    let cookie = ("cookie", session.as_str());
+    let (status, _, body) = raw(&state, "GET", "/ui/api/me", &[cookie], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, r#"{"sign_out":true,"user":"alice@example.com"}"#);
+    let (status, _, _) = raw(&state, "GET", "/ui/", &[cookie], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, body) = raw(
+        &state,
+        "POST",
+        "/ui/api/incidents",
+        &[JSON, UI, cookie],
+        r#"{"title": "t"}"#,
+    )
+    .await;
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    raw(
+        &state,
+        "POST",
+        &format!("/ui/api/incidents/{id}/ack"),
+        &[JSON, UI, cookie],
+        r#"{"by": "mallory"}"#,
+    )
+    .await;
+    let inc = state.db.get(&id).await.unwrap().unwrap();
+    assert_eq!(inc.acknowledged_by.as_deref(), Some("alice@example.com"));
+
+    // Sign out clears the cookie, and leaves you on a page of our own.
+    let (status, _, body) = raw(&state, "GET", "/ui/auth/signed-out", &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("signed out"), "{body}");
+    let (status, headers, _) = raw(&state, "POST", "/ui/api/logout", &[UI, cookie], "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(set_cookies(&headers)[0].starts_with("cmm_session=;"));
+
+    // A sign-in attempt cookie (anyone can get one) isn't a session.
+    let (_, headers, _) = raw(&state, "GET", "/ui/auth/login", &[], "").await;
+    let attempt = cookie_pair(&set_cookies(&headers), "cmm_login");
+    let as_session = attempt.replacen("cmm_login=", "cmm_session=", 1);
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        "/ui/api/oncall",
+        &[("cookie", &as_session)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A forged session, a mismatched state, or no sign-in cookie: refused.
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        "/ui/api/oncall",
+        &[("cookie", "cmm_session=eyJ9.bad")],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (st, _, login_cookie) = sign_in(serde_json::json!({})).await;
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        &format!("/ui/auth/callback?code=c1&state=not-{st}"),
+        &[("cookie", &login_cookie)],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        &format!("/ui/auth/callback?code=c1&state={st}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // An account from another domain, or a personal one: no session.
+    for overrides in [
+        serde_json::json!({ "email": "bob@other.com", "hd": "other.com" }),
+        serde_json::json!({ "email": "bob@gmail.com", "hd": null }),
+    ] {
+        let (st, _, login_cookie) = sign_in(overrides).await;
+        let (status, headers, body) = raw(
+            &state,
+            "GET",
+            &format!("/ui/auth/callback?code=c2&state={st}"),
+            &[("cookie", &login_cookie)],
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.contains("can&#39;t use this dashboard") || body.contains("can't use"),
+            "{body}"
+        );
+        assert!(!set_cookies(&headers)
+            .iter()
+            .any(|c| c.starts_with("cmm_session=")));
+    }
+
+    // The user header is ignored when Google sign-in is on (and the config
+    // refuses both at once).
+    assert!(Config::parse(&format!(
+        "{CONFIG}dashboard:\n  enabled: true\n  user_header: X-Forwarded-User\n  google: {{ client_id: c, client_secret: s, domains: [example.com] }}\n"
+    ))
+    .is_err());
+    let (status, _, _) = raw(
+        &state,
+        "GET",
+        "/ui/api/oncall",
+        &[("x-forwarded-user", "alice@example.com")],
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn no_sign_in_only_answers_local_requests() {
+    let (state, _) = setup_with(&format!(
+        "{CONFIG}dashboard: {{ enabled: true, no_sign_in: true }}\n"
+    ))
+    .await;
+    for (host, want) in [
+        ("localhost:8080", StatusCode::OK),
+        ("127.0.0.1", StatusCode::OK),
+        ("[::1]:8080", StatusCode::OK),
+        ("pager.example.com", StatusCode::OK),
+        // DNS rebinding: someone else's name pointed at this machine.
+        ("evil.example.net", StatusCode::FORBIDDEN),
+        ("localhost.evil.example.net", StatusCode::FORBIDDEN),
+    ] {
+        for uri in ["/ui/", "/ui/api/oncall"] {
+            let (status, _, _) = raw(&state, "GET", uri, &[("host", host)], "").await;
+            assert_eq!(status, want, "{host} {uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn schedule_says_when_it_was_cut_short() {
+    let config = CONFIG
+        .replace("shift_length: 7d", "shift_length: 5m")
+        .replace(
+            "overrides:\n  # Pin the rotation so the test doesn't depend on today's date.\n  - { person: alice, start: 2000-01-01T00:00:00Z, end: 2100-01-01T00:00:00Z }\n",
+            "overrides: []\n",
+        );
+    assert!(config.contains("shift_length: 5m") && config.contains("overrides: []"));
+    let (state, _) = setup_with(&config).await;
+    let (_, body) = send(
+        &state,
+        "GET",
+        "/api/schedule?days=90",
+        Some("api-secret"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(body["truncated"], true);
+    let shifts = body["shifts"].as_array().unwrap();
+    assert_eq!(body["to"], shifts.last().unwrap()["end"]);
+    let (_, body) = send(
+        &state,
+        "GET",
+        "/api/schedule?days=1",
+        Some("api-secret"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(body["truncated"], false);
+}

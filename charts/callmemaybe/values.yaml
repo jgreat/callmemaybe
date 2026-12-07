@@ -15,6 +15,7 @@ secret:
     API_TOKEN: ""
     TWILIO_ACCOUNT_SID: ""
     TWILIO_AUTH_TOKEN: ""
+    GOOGLE_CLIENT_SECRET: ""   # only for the dashboard's Google sign-in
 
 # Rendered verbatim to /etc/callmemaybe/config.yaml. See config.example.yaml.
 config:
@@ -30,6 +31,19 @@ config:
   # legal:
   #   organization: Example Corp
   #   support_email: oncall@example.com
+  # Web dashboard at /ui (routed by ingress.dashboard). It uses the API without
+  # the API token, so people must sign in: with Google (below), or through a
+  # proxy in front of ingress.dashboard (then set user_header, not google).
+  # Google redirects back to <public_url>/ui/auth/callback.
+  # dashboard:
+  #   enabled: true
+  #   # public_url: https://oncall.internal.example.com   # if not server.public_url
+  #   google:
+  #     client_id: 1234567890-abc.apps.googleusercontent.com
+  #     client_secret: "${GOOGLE_CLIENT_SECRET}"
+  #     domains: [example.com]   # Google Workspace domains allowed to sign in
+  #     # session_length: 12h
+  #   # user_header: X-Auth-Request-User   # with a signing-in proxy instead
   provider:
     type: log
     # type: twilio
@@ -86,6 +100,20 @@ ingress:
     #    hosts: [callmemaybe.example.com]
   # /api (on-call lookup and incident management; needs API_TOKEN).
   api:
+    enabled: false
+    className: ""
+    annotations: {}
+    host: callmemaybe.example.com
+    tls: []
+    #  - secretName: callmemaybe-tls
+    #    hosts: [callmemaybe.example.com]
+  # /ui, the web dashboard (needs config.dashboard.enabled). With
+  # config.dashboard.google, the app signs people in itself. Without it, put
+  # authentication on this ingress, for example
+  #   nginx.ingress.kubernetes.io/auth-url: https://oauth2.example.com/oauth2/auth
+  #   nginx.ingress.kubernetes.io/auth-signin: https://oauth2.example.com/oauth2/start?rd=$scheme://$host$escaped_request_uri
+  #   nginx.ingress.kubernetes.io/auth-response-headers: X-Auth-Request-User
+  dashboard:
     enabled: false
     className: ""
     annotations: {}

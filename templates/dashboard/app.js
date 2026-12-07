@@ -1,0 +1,476 @@
+// callmemaybe dashboard.
+//
+// Talks to the API at /ui/api. People sign in with Google (if configured) or
+// through a proxy in front of /ui. Every string from the server is added as
+// text (never as HTML), because incident titles and summaries come from
+// Grafana alerts.
+
+const API = "/ui/api";
+const REFRESH_MS = 15000;
+const BY_KEY = "callmemaybe.by";
+const SIGNED_OUT = "/ui/auth/signed-out";
+/** Where to come back to after signing in (sessionStorage). */
+const RETURN_KEY = "callmemaybe.return";
+
+/** The signed-in user (from Google or the proxy), or null if unknown. */
+let me = null;
+/** The current view's refresh function. */
+let refreshView = null;
+/** Bumped on every navigation, so a slow refresh can't draw over a newer view. */
+let generation = 0;
+
+// --- Helpers ---------------------------------------------------------------
+
+/** Build an element. Children that aren't nodes are added as text. */
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : String(v));
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : String(c));
+  }
+  return el;
+}
+
+async function api(method, path, body) {
+  const opts = {
+    method,
+    credentials: "same-origin",
+    headers: { "X-Callmemaybe-Dashboard": "1", Accept: "application/json" },
+  };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(API + path, opts);
+  const signIn = resp.status === 401 && resp.headers.get("X-Callmemaybe-Sign-In");
+  if (signIn) {
+    // Google sign-in, and not signed in or the session expired. Come back
+    // to this page (e.g. an incident) afterwards.
+    if (location.hash.startsWith("#/")) sessionStorage.setItem(RETURN_KEY, location.hash);
+    location.assign(signIn);
+    throw new Error("Signing in again…");
+  }
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`${resp.status} ${text.trim() || resp.statusText}`);
+  }
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    // A sign-in page instead of JSON: the proxy session has probably expired.
+    throw new Error("Unexpected response. Your sign-in may have expired: reload the page.");
+  }
+}
+
+const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+/** A time in the browser's time zone, with UTC on hover. */
+function time(iso) {
+  if (!iso) return h("span", { class: "muted" }, "—");
+  const d = new Date(iso);
+  return h("time", { datetime: iso, title: d.toISOString().replace(".000Z", "Z") }, dateFmt.format(d));
+}
+
+/** "5m ago" or "in 2h". */
+function relative(iso) {
+  const secs = Math.round((new Date(iso) - Date.now()) / 1000);
+  const abs = Math.abs(secs);
+  const [n, unit] =
+    abs < 60 ? [abs, "s"] :
+    abs < 3600 ? [Math.floor(abs / 60), "m"] :
+    abs < 86400 ? [Math.floor(abs / 3600), "h"] :
+    [Math.floor(abs / 86400), "d"];
+  return secs < 0 ? `${n}${unit} ago` : `in ${n}${unit}`;
+}
+
+function ago(iso) {
+  const d = new Date(iso);
+  return h("time", { datetime: iso, title: d.toISOString().replace(".000Z", "Z") }, relative(iso));
+}
+
+/** Name to record acknowledgements and silences under, if the proxy doesn't say. */
+function by() {
+  if (me) return undefined;
+  return (localStorage.getItem(BY_KEY) || "").trim() || undefined;
+}
+
+function showError(err) {
+  const el = document.getElementById("error");
+  if (err) {
+    el.textContent = err instanceof Error ? err.message : String(err);
+    el.hidden = false;
+  } else {
+    el.hidden = true;
+  }
+}
+
+/** Run `fn` with `button` disabled, then refresh. */
+async function act(button, fn) {
+  button.disabled = true;
+  try {
+    await fn();
+    showError(null);
+  } catch (e) {
+    showError(e);
+  } finally {
+    button.disabled = false;
+  }
+  await refresh();
+}
+
+function statusCell(status) {
+  return h("span", { class: `status ${status}` }, status);
+}
+
+// --- Shared pieces ---------------------------------------------------------
+
+function banner(silenced) {
+  const el = document.getElementById("banner");
+  if (!silenced) {
+    el.hidden = true;
+    return;
+  }
+  el.replaceChildren(
+    "Paging is silenced until ",
+    time(silenced.ends_at),
+    silenced.reason ? ` (${silenced.reason})` : "",
+    ". Incidents are still tracked. ",
+    h("a", { href: "#/silences" }, "Manage silences"),
+  );
+  el.hidden = false;
+}
+
+function incidentTable(list) {
+  if (list.length === 0) return h("p", { class: "muted" }, "No incidents.");
+  return h("table", {},
+    h("thead", {}, h("tr", {},
+      h("th", {}, "#"), h("th", {}, "Status"), h("th", {}, "Title"),
+      h("th", {}, "Opened"), h("th", {}, "Acknowledged by"))),
+    h("tbody", {}, list.map((inc) => h("tr", {},
+      h("td", {}, inc.number),
+      h("td", {}, statusCell(inc.status)),
+      h("td", { class: "wrap" }, h("a", { href: `#/incident/${encodeURIComponent(inc.id)}` }, inc.title)),
+      h("td", {}, ago(inc.created_at)),
+      h("td", { class: "wrap" }, inc.acknowledged_by ?? "")))));
+}
+
+// --- Views -----------------------------------------------------------------
+// Each view draws its fixed parts (forms) once and returns a function that
+// redraws its data, so a refresh doesn't wipe what someone is typing.
+
+function overview(main) {
+  const people = h("div", { class: "grid" });
+  const open = h("div");
+  const title = h("input", { name: "title", required: true, class: "wide", maxlength: 200 });
+  const summary = h("input", { name: "summary", class: "wide", placeholder: "Read out on the call" });
+  const send = h("button", { type: "submit" }, "Page now");
+  const form = h("form", {
+    onsubmit: (e) => {
+      e.preventDefault();
+      if (!confirm("Page whoever is on call now?")) return;
+      act(send, async () => {
+        const inc = await api("POST", "/incidents", {
+          title: title.value.trim(),
+          summary: summary.value.trim() || undefined,
+        });
+        form.reset();
+        location.hash = `#/incident/${encodeURIComponent(inc.id)}`;
+      });
+    },
+  }, h("label", {}, "Title", title), h("label", {}, "Summary", summary), send);
+
+  main.append(
+    h("h1", {}, "Overview"), people,
+    h("h2", {}, "Open incidents"), open,
+    h("h2", {}, "Page now"), h("div", { class: "card" }, form),
+  );
+  return async (oc) => {
+    const list = await api("GET", "/incidents");
+    people.replaceChildren(
+      h("div", { class: "card" },
+        h("div", { class: "muted" }, oc.oncall.is_override ? "On call (override)" : "On call"),
+        h("div", { class: "big" }, oc.oncall.person.name),
+        h("div", { class: "muted" }, "until ", time(oc.oncall.until))),
+      h("div", { class: "card" },
+        h("div", { class: "muted" }, "Backup"),
+        h("div", { class: "big" }, oc.next.name),
+        h("div", { class: "muted" }, "next in rotation")),
+    );
+    open.replaceChildren(incidentTable(list));
+  };
+}
+
+function incidents(main) {
+  const all = h("input", { type: "checkbox", onchange: () => refresh() });
+  const table = h("div");
+  main.append(
+    h("h1", {}, "Incidents"),
+    h("label", { class: "toggle" }, all, "Show resolved incidents"),
+    table,
+  );
+  return async () => {
+    const list = await api("GET", all.checked ? "/incidents?all=true" : "/incidents");
+    table.replaceChildren(incidentTable(list));
+  };
+}
+
+function incident(main, id) {
+  const box = h("div");
+  main.append(h("p", {}, h("a", { href: "#/incidents" }, "← Incidents")), box);
+  const path = `/incidents/${encodeURIComponent(id)}`;
+  return async (oc) => {
+    const { incident: inc, calls } = await api("GET", path);
+    const actions = h("div", { class: "actions" });
+    if (inc.status === "triggered") {
+      const ack = h("button", {
+        onclick: () => act(ack, () => api("POST", `${path}/ack`, { by: by() })),
+      }, "Acknowledge");
+      actions.append(ack);
+    }
+    if (inc.status !== "resolved") {
+      const resolve = h("button", {
+        class: "secondary",
+        onclick: () => {
+          if (confirm(`Resolve #${inc.number}?`)) act(resolve, () => api("POST", `${path}/resolve`));
+        },
+      }, "Resolve");
+      actions.append(resolve);
+    }
+    let next = time(inc.next_action_at);
+    if (inc.status === "triggered" && inc.next_action_at === null) {
+      next = h("span", { class: "muted" }, "none: escalation finished");
+    } else if (inc.status === "triggered" && oc.silenced) {
+      next = h("span", {}, time(inc.next_action_at), " (held by a silence)");
+    }
+    box.replaceChildren(
+      h("h1", { class: "wrap" }, `#${inc.number} ${inc.title}`),
+      h("div", { class: "card" },
+        h("p", { class: "summary" }, inc.summary),
+        h("dl", {},
+          h("dt", {}, "Status"), h("dd", {}, statusCell(inc.status)),
+          h("dt", {}, "Opened"), h("dd", {}, time(inc.created_at)),
+          h("dt", {}, "Updated"), h("dd", {}, time(inc.updated_at)),
+          h("dt", {}, "Acknowledged"), h("dd", {}, time(inc.acknowledged_at),
+            inc.acknowledged_by ? ` by ${inc.acknowledged_by}` : ""),
+          h("dt", {}, "Resolved"), h("dd", {}, time(inc.resolved_at)),
+          h("dt", {}, "Escalation"),
+          h("dd", {}, `next page is step ${inc.step_index + 1}, attempt ${inc.attempt + 1}, cycle ${inc.cycle + 1}`),
+          h("dt", {}, "Next page"), h("dd", {}, inc.status === "triggered" ? next : "—"),
+        ),
+        actions),
+      h("h2", {}, "Pages"),
+      calls.length === 0
+        ? h("p", { class: "muted" }, "Nobody has been paged yet.")
+        : h("table", {},
+          h("thead", {}, h("tr", {},
+            h("th", {}, "Time"), h("th", {}, "Via"), h("th", {}, "Person"),
+            h("th", {}, "Phone"), h("th", {}, "Result"))),
+          h("tbody", {}, calls.map((c) => h("tr", {},
+            h("td", {}, time(c.created_at)),
+            h("td", {}, c.channel === "sms" ? "text" : "call"),
+            h("td", {}, c.person),
+            h("td", {}, c.phone),
+            h("td", { class: "wrap" }, c.error ? `failed: ${c.error}` : "sent"))))),
+    );
+  };
+}
+
+function silences(main) {
+  const mode = h("select", {},
+    h("option", { value: "for" }, "For"),
+    h("option", { value: "until" }, "Until"));
+  const dur = h("input", { placeholder: "2h", pattern: "[0-9]+[smhd]", title: "e.g. 30m, 2h, 1d", required: true, size: 6 });
+  const until = h("input", { type: "datetime-local" });
+  const untilLabel = h("label", { hidden: true }, "Ends", until);
+  const durLabel = h("label", {}, "Duration", dur);
+  mode.addEventListener("change", () => {
+    const isFor = mode.value === "for";
+    durLabel.hidden = !isFor;
+    untilLabel.hidden = isFor;
+    dur.required = isFor;
+    until.required = !isFor;
+  });
+  const reason = h("input", { class: "wide", maxlength: 500, placeholder: "db maintenance" });
+  const start = h("button", { type: "submit" }, "Silence paging");
+  const form = h("form", {
+    onsubmit: (e) => {
+      e.preventDefault();
+      const body = { reason: reason.value.trim() || undefined, by: by() };
+      if (mode.value === "for") body.for = dur.value.trim();
+      else body.until = new Date(until.value).toISOString();
+      act(start, async () => {
+        await api("POST", "/silences", body);
+        form.reset();
+        mode.dispatchEvent(new Event("change"));
+      });
+    },
+  }, h("label", {}, "Silence", mode), durLabel, untilLabel, h("label", {}, "Reason", reason), start);
+
+  const all = h("input", { type: "checkbox", onchange: () => refresh() });
+  const table = h("div");
+  main.append(
+    h("h1", {}, "Silences"),
+    h("p", { class: "muted" },
+      "A silence holds all calls and texts until it ends. Incidents are still opened, ",
+      "acknowledged and resolved. At most 7 days."),
+    h("div", { class: "card" }, form),
+    h("label", { class: "toggle" }, all, "Show ended silences"),
+    table,
+  );
+  return async () => {
+    const list = await api("GET", all.checked ? "/silences?all=true" : "/silences");
+    if (list.length === 0) {
+      table.replaceChildren(h("p", { class: "muted" }, all.checked ? "No silences." : "No active silences."));
+      return;
+    }
+    table.replaceChildren(h("table", {},
+      h("thead", {}, h("tr", {},
+        h("th", {}, "State"), h("th", {}, "From"), h("th", {}, "Until"),
+        h("th", {}, "Reason"), h("th", {}, "By"), h("th", {}, ""))),
+      h("tbody", {}, list.map((s) => {
+        const end = h("button", {
+          class: "danger",
+          onclick: () => {
+            if (confirm("End this silence? Paging resumes now.")) {
+              act(end, () => api("DELETE", `/silences/${encodeURIComponent(s.id)}`, { by: by() }));
+            }
+          },
+        }, "End now");
+        const state = s.active ? "active" : s.removed_at ? `ended early by ${s.removed_by}` : "ended";
+        return h("tr", {},
+          h("td", {}, state),
+          h("td", {}, time(s.starts_at)),
+          h("td", {}, time(s.removed_at ?? s.ends_at)),
+          h("td", { class: "wrap" }, s.reason ?? ""),
+          h("td", { class: "wrap" }, s.created_by),
+          h("td", {}, s.active ? end : ""));
+      }))));
+  };
+}
+
+function schedule(main) {
+  const table = h("div");
+  main.append(
+    h("h1", {}, "Schedule"),
+    h("p", { class: "muted" }, "The next 4 weeks. The schedule is set in the config file."),
+    table,
+  );
+  return async () => {
+    const { shifts, truncated, to } = await api("GET", "/schedule?days=28");
+    const note = truncated
+      ? h("p", { class: "muted" }, "The schedule changes too often to list 4 weeks; shown until ", time(to), ".")
+      : null;
+    table.replaceChildren(note ?? "", h("table", {},
+      h("thead", {}, h("tr", {},
+        h("th", {}, "On call"), h("th", {}, "From"), h("th", {}, "Until"), h("th", {}, ""))),
+      h("tbody", {}, shifts.map((s, i) => h("tr", {},
+        h("td", {}, s.person),
+        h("td", {}, i === 0 ? "now" : time(s.start)),
+        h("td", {}, time(s.end)),
+        h("td", { class: "muted" }, s.is_override ? "override" : ""))))));
+  };
+}
+
+// --- Routing and refresh ---------------------------------------------------
+
+const routes = [
+  [/^#?\/?$/, overview, "#/"],
+  [/^#\/incidents$/, incidents, "#/incidents"],
+  [/^#\/incident\/([^/]+)$/, incident, "#/incidents"],
+  [/^#\/silences$/, silences, "#/silences"],
+  [/^#\/schedule$/, schedule, "#/schedule"],
+];
+
+function navigate() {
+  generation++;
+  const main = document.getElementById("view");
+  main.replaceChildren();
+  showError(null);
+  const hash = location.hash || "#/";
+  for (const [re, view, nav] of routes) {
+    const m = hash.match(re);
+    if (!m) continue;
+    for (const a of document.querySelectorAll("nav a")) {
+      a.classList.toggle("active", a.getAttribute("href") === nav);
+    }
+    refreshView = view(main, ...m.slice(1).map(decodeURIComponent));
+    refresh();
+    return;
+  }
+  main.append(h("p", {}, "Not found. ", h("a", { href: "#/" }, "Overview")));
+  refreshView = null;
+}
+
+async function refresh() {
+  const gen = generation;
+  try {
+    const oc = await api("GET", "/oncall");
+    if (gen !== generation) return;
+    banner(oc.silenced);
+    if (refreshView) await refreshView(oc);
+    if (gen !== generation) return;
+    document.getElementById("updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    if (gen === generation) showError(e);
+  }
+}
+
+async function start() {
+  const back = sessionStorage.getItem(RETURN_KEY);
+  sessionStorage.removeItem(RETURN_KEY);
+  if (back && back.startsWith("#/") && (location.hash === "" || location.hash === "#/")) {
+    history.replaceState(null, "", back);
+  }
+  const who = document.getElementById("who");
+  let signOut = false;
+  try {
+    const info = await api("GET", "/me");
+    me = info.user;
+    signOut = info.sign_out;
+  } catch (e) {
+    showError(e);
+  }
+  if (me) {
+    who.append("Signed in as ", h("strong", {}, me));
+    if (signOut) {
+      const out = h("button", {
+        class: "secondary",
+        onclick: async () => {
+          out.disabled = true;
+          try {
+            await api("POST", "/logout");
+          } finally {
+            location.assign(SIGNED_OUT);
+          }
+        },
+      }, "Sign out");
+      who.append(out);
+    }
+  } else {
+    const name = h("input", {
+      placeholder: "Your name",
+      size: 12,
+      value: localStorage.getItem(BY_KEY) || "",
+      title: "Recorded on acknowledgements and silences",
+      onchange: () => localStorage.setItem(BY_KEY, name.value.trim()),
+    });
+    who.append(h("label", {}, name));
+  }
+  window.addEventListener("hashchange", navigate);
+  navigate();
+  setInterval(() => {
+    if (!document.hidden) refresh();
+  }, REFRESH_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refresh();
+  });
+}
+
+start();

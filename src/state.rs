@@ -7,6 +7,7 @@ use anyhow::Result;
 use tokio::sync::{watch, Notify};
 
 use crate::{
+    auth::GoogleLogin,
     config::Config,
     db::{Cursor, Db, NewCall},
     provider::Provider,
@@ -29,6 +30,8 @@ pub struct AppState {
     /// The silence the escalation loop last saw holding pages, so it logs
     /// once when paging is held and once when it resumes.
     pub silenced_by: Mutex<Option<String>>,
+    /// Google sign-in for the dashboard, if `dashboard.google` is set.
+    pub google: Option<GoogleLogin>,
 }
 
 impl AppState {
@@ -38,8 +41,12 @@ impl AppState {
         Ok(Self::new(config, db, provider))
     }
 
+    /// Panics if Google sign-in can't be set up (no random numbers or TLS),
+    /// which only happens at startup.
     pub fn new(config: Config, db: Db, provider: Arc<dyn Provider>) -> Self {
+        let google = GoogleLogin::new(&config).expect("setting up Google sign-in");
         Self {
+            google,
             schedule: Schedule::new(&config),
             config,
             db,
