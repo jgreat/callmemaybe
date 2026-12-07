@@ -434,7 +434,7 @@ const MAX_DURATION: Duration = Duration::from_secs(365 * 86400);
 /// Deserializes a duration written as a whole number followed by one unit:
 /// `s` (seconds), `m` (minutes), `h` (hours) or `d` (days, 24 hours), e.g.
 /// `90s`, `5m`, `12h`, `7d`.
-mod duration {
+pub(crate) mod duration {
     use std::time::Duration;
 
     use serde::{de::Error, Deserialize, Deserializer};
@@ -452,7 +452,8 @@ mod duration {
         deserialize(d).map(Some)
     }
 
-    fn parse(s: &str) -> Option<Duration> {
+    /// Parse a duration such as `5m` or `7d`; `None` if it isn't one.
+    pub(crate) fn parse(s: &str) -> Option<Duration> {
         let unit = match s.chars().last()? {
             's' => 1,
             'm' => 60,

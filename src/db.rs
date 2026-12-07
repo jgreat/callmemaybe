@@ -64,6 +64,20 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE call_attempts ADD COLUMN channel TEXT NOT NULL DEFAULT 'call';
     CREATE INDEX call_attempts_phone ON call_attempts(phone);
     "#,
+    // 2: silence windows, which hold paging until they end.
+    r#"
+    CREATE TABLE silences (
+        id         TEXT PRIMARY KEY,
+        starts_at  INTEGER NOT NULL,
+        ends_at    INTEGER NOT NULL,
+        reason     TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        removed_at INTEGER,          -- set when ended early
+        removed_by TEXT
+    );
+    CREATE INDEX silences_ends ON silences(ends_at);
+    "#,
 ];
 
 /// Apply the migrations `pool` hasn't had yet, each in its own transaction.
@@ -137,6 +151,31 @@ pub struct CallAttempt {
     pub error: Option<String>,
     #[serde(with = "ts")]
     pub created_at: i64,
+}
+
+/// A window during which nobody is paged. Incidents are still opened,
+/// updated and resolved; their escalation just waits for the window to end.
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct Silence {
+    pub id: String,
+    #[serde(with = "ts")]
+    pub starts_at: i64,
+    #[serde(with = "ts")]
+    pub ends_at: i64,
+    pub reason: Option<String>,
+    pub created_by: String,
+    #[serde(with = "ts")]
+    pub created_at: i64,
+    /// When it was ended early, if it was.
+    #[serde(with = "ts_opt")]
+    pub removed_at: Option<i64>,
+    pub removed_by: Option<String>,
+}
+
+impl Silence {
+    pub fn is_active(&self, now: i64) -> bool {
+        self.removed_at.is_none() && self.starts_at <= now && now < self.ends_at
+    }
 }
 
 /// Where an incident is in its escalation chain.
@@ -406,6 +445,85 @@ impl Db {
         Ok(())
     }
 
+    /// Start a silence that lasts from `now` until `ends_at`.
+    pub async fn create_silence(
+        &self,
+        ends_at: i64,
+        reason: Option<&str>,
+        by: &str,
+        now: i64,
+    ) -> Result<Silence> {
+        Ok(sqlx::query_as(
+            r#"
+            INSERT INTO silences (id, starts_at, ends_at, reason, created_by, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?2)
+            RETURNING *
+            "#,
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(now)
+        .bind(ends_at)
+        .bind(reason)
+        .bind(by)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// The active silence that ends last, if paging is silenced at `now`.
+    pub async fn active_silence(&self, now: i64) -> Result<Option<Silence>> {
+        Ok(sqlx::query_as(
+            r#"
+            SELECT * FROM silences
+            WHERE removed_at IS NULL AND starts_at <= ?1 AND ends_at > ?1
+            ORDER BY ends_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Active silences, or with `all` every silence, newest first.
+    pub async fn list_silences(&self, all: bool, now: i64, limit: i64) -> Result<Vec<Silence>> {
+        let sql = if all {
+            "SELECT * FROM silences ORDER BY created_at DESC, rowid DESC LIMIT ?2"
+        } else {
+            r#"SELECT * FROM silences
+               WHERE removed_at IS NULL AND starts_at <= ?1 AND ends_at > ?1
+               ORDER BY created_at DESC, rowid DESC LIMIT ?2"#
+        };
+        Ok(sqlx::query_as(sql)
+            .bind(now)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn get_silence(&self, id: &str) -> Result<Option<Silence>> {
+        Ok(sqlx::query_as("SELECT * FROM silences WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// End a silence now. Returns `None` if it doesn't exist or has
+    /// already ended.
+    pub async fn remove_silence(&self, id: &str, by: &str, now: i64) -> Result<Option<Silence>> {
+        Ok(sqlx::query_as(
+            r#"
+            UPDATE silences SET removed_at = ?2, removed_by = ?3
+            WHERE id = ?1 AND removed_at IS NULL AND ends_at > ?2
+            RETURNING *
+            "#,
+        )
+        .bind(id)
+        .bind(now)
+        .bind(by)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn calls_for(&self, incident_id: &str) -> Result<Vec<CallAttempt>> {
         Ok(
             sqlx::query_as("SELECT * FROM call_attempts WHERE incident_id = ?1 ORDER BY id")
@@ -605,5 +723,45 @@ mod tests {
         assert_eq!(acked.next_action_at, None);
         assert!(db.acknowledge(&a.id, "bob", 160).await.unwrap().is_none());
         assert!(db.due(10_000).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn silences_are_active_until_they_end_or_are_removed() {
+        let db = Db::connect(":memory:").await.unwrap();
+        assert!(db.active_silence(100).await.unwrap().is_none());
+        let short = db.create_silence(200, None, "api", 100).await.unwrap();
+        let long = db
+            .create_silence(300, Some("maint"), "alice", 100)
+            .await
+            .unwrap();
+        // The one that ends last decides how long paging is held.
+        assert_eq!(db.active_silence(150).await.unwrap().unwrap().id, long.id);
+        assert_eq!(db.list_silences(false, 150, 50).await.unwrap().len(), 2);
+        // `short` expires at 200; only `long` is active after that.
+        let active = db.list_silences(false, 200, 50).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, long.id);
+        // An expired silence can't be removed.
+        assert!(db
+            .remove_silence(&short.id, "bob", 250)
+            .await
+            .unwrap()
+            .is_none());
+        let removed = db
+            .remove_silence(&long.id, "bob", 250)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(removed.removed_at, Some(250));
+        assert_eq!(removed.removed_by.as_deref(), Some("bob"));
+        assert!(!removed.is_active(260));
+        assert!(db.active_silence(260).await.unwrap().is_none());
+        // Removing twice is refused.
+        assert!(db
+            .remove_silence(&long.id, "bob", 260)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(db.list_silences(true, 260, 50).await.unwrap().len(), 2);
     }
 }

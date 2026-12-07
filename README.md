@@ -27,6 +27,10 @@ Grafana ──webhook──▶ callmemaybe ──REST──▶ Twilio ──☎ 
   the default) or, if [texting](#texting-optional) is on, by text (`via: sms`).
   It waits `ack_timeout` after each page; a step can set its own. After the
   last step, the whole chain runs again `repeat` more times, then paging stops.
+- **Silences.** A [silence](#silences) holds all paging for a while, for
+  planned maintenance or an outage that is already being worked. Incidents are
+  still opened, acknowledged and resolved; when the silence ends, whatever is
+  still unacknowledged pages from where its escalation left off.
 - **Durability.** Incidents and escalation progress are stored in SQLite, so a
   restart picks up where it left off.
 - **Providers.** Calls and texts go through the `Provider` trait
@@ -175,14 +179,46 @@ the API is disabled.
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/oncall` | who is on call now, until when, and the backup |
+| GET | `/api/oncall` | who is on call now, until when, the backup, and the active silence (`silenced`, or null) |
 | GET | `/api/incidents[?all=true]` | open incidents (or all) |
 | GET | `/api/incidents/{id}` | incident plus its page attempts (`calls`, each with `channel`: `call` or `sms`) |
 | POST | `/api/incidents` | `{"title": "...", "summary": "..."}`: page now (useful for testing) |
 | POST | `/api/incidents/{id}/ack` | acknowledge (`{"by": "name"}` optional) |
 | POST | `/api/incidents/{id}/resolve` | resolve |
+| POST | `/api/silences` | hold all paging; see [Silences](#silences) |
+| GET | `/api/silences[?all=true]` | active silences (or all, newest first) |
+| DELETE | `/api/silences/{id}` | end a silence now (`{"by": "name"}` optional) |
 
 `GET /healthz` is unauthenticated.
+
+### Silences
+
+A silence holds every page, calls and texts, until it ends. Give how long it
+lasts (`for`, a whole number followed by `s`, `m`, `h` or `d`) or when it ends
+(`until`, an RFC 3339 time), but not both. Each silence can last at most 7
+days.
+`reason` (up to 500 characters) and `by` (up to 100, default `api`) are
+optional.
+
+```sh
+curl -X POST https://pager.example.com/api/silences \
+  -H 'Authorization: Bearer <api_token>' -H 'Content-Type: application/json' \
+  -d '{"for": "2h", "reason": "db maintenance", "by": "alice"}'
+```
+
+While a silence is active, incidents are still opened, updated, acknowledged
+and resolved, but nobody is paged and escalation doesn't move on. A call or
+text that was already being sent when the silence started still goes out.
+When the silence expires, or is ended early with `DELETE /api/silences/{id}`,
+every incident that is still unacknowledged pages at once, from the step it
+had reached. If silences overlap, paging is held until the last one ends, so
+removing one of them doesn't resume paging while another is still active.
+
+Silences are kept in the database, so they survive a restart. Starting,
+removing and the end of a silence are logged.
+
+Silences apply to all paging. To stop one alert from reaching callmemaybe at
+all, use a silence in Grafana instead.
 
 ## Development
 

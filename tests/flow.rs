@@ -33,6 +33,10 @@ struct MockProvider {
     /// During the n-th call (counting from 1), acknowledge every other open
     /// incident. 0 means never.
     ack_others_on_call: AtomicUsize,
+    /// During the n-th call (counting from 1), start a one-hour silence at
+    /// `silence_at` (unix seconds). 0 means never.
+    silence_on_call: AtomicUsize,
+    silence_at: AtomicI64,
     /// During the n-th call (counting from 1), request shutdown. 0 means never.
     shutdown_on_call: AtomicUsize,
     /// While a call is "in flight", make call_attempts unwritable.
@@ -66,6 +70,13 @@ impl Provider for MockProvider {
                     st.db.acknowledge(&inc.id, "someone", 0).await.unwrap();
                 }
             }
+        }
+        if self.silence_on_call.load(Ordering::SeqCst) == nth {
+            let t = self.silence_at.load(Ordering::SeqCst);
+            st.db
+                .create_silence(t + 3600, None, "test", t)
+                .await
+                .unwrap();
         }
         if self.shutdown_on_call.load(Ordering::SeqCst) == nth {
             st.shutdown.send_replace(true);
@@ -491,6 +502,50 @@ async fn does_not_call_incident_acked_during_batch() {
     assert_eq!(recorded, max);
     assert_eq!(never_called.len(), 1, "the waiting incident was not called");
     assert_eq!(never_called[0].status, status::ACKNOWLEDGED);
+}
+
+#[tokio::test]
+async fn silence_started_during_batch_holds_waiting_incident() {
+    let (state, provider) = setup().await;
+    let max = escalation::MAX_CONCURRENT_CALLS;
+    // One more than can be paged at once, so the last waits for a slot.
+    fire_alerts(&state, max + 1).await;
+    let t0 = Timestamp::now();
+    // Once every slot is busy, start a silence; calls last long enough that
+    // none finishes first.
+    provider.silence_on_call.store(max, Ordering::SeqCst);
+    provider.silence_at.store(t0.as_second(), Ordering::SeqCst);
+    provider.call_delay_ms.store(100, Ordering::SeqCst);
+    escalation::tick(&state, &at(t0)).await.unwrap();
+
+    // The calls in flight finished and were recorded; the waiting incident
+    // kept its cursor and deadline.
+    assert_eq!(calls(&provider).len(), max);
+    let open = state.db.list(true, 10).await.unwrap();
+    let waiting: Vec<_> = open.iter().filter(|i| i.attempt == 0).collect();
+    assert_eq!(waiting.len(), 1, "the waiting incident was not paged");
+    let held = waiting[0].clone();
+    assert!(held.next_action_at.is_some_and(|t| t <= t0.as_second()));
+    assert!(state.db.calls_for(&held.id).await.unwrap().is_empty());
+
+    // Still held on later ticks, then paged once the silence is removed.
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert_eq!(calls(&provider).len(), max);
+    let id = state
+        .db
+        .active_silence(t0.as_second())
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    state
+        .db
+        .remove_silence(&id, "test", t0.as_second())
+        .await
+        .unwrap();
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert_eq!(calls(&provider).len(), max + 1);
+    assert_eq!(state.db.get(&held.id).await.unwrap().unwrap().attempt, 1);
 }
 
 #[tokio::test]
@@ -927,4 +982,227 @@ async fn texting_off_calls_instead_and_ignores_replies() {
         state.db.list(true, 10).await.unwrap()[0].status,
         status::TRIGGERED
     );
+}
+
+// --- Silences -------------------------------------------------------------
+
+/// Start a silence through the API; returns its JSON.
+async fn silence(state: &Arc<AppState>, body: serde_json::Value) -> serde_json::Value {
+    let (status, json) = send(
+        state,
+        "POST",
+        "/api/silences",
+        Some("api-secret"),
+        body.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{json}");
+    json
+}
+
+async fn api_get(state: &Arc<AppState>, uri: &str) -> serde_json::Value {
+    let (status, json) = send(state, "GET", uri, Some("api-secret"), String::new()).await;
+    assert_eq!(status, StatusCode::OK);
+    json
+}
+
+#[tokio::test]
+async fn silence_holds_pages_until_it_expires() {
+    let (state, provider) = setup().await;
+    let s = silence(
+        &state,
+        serde_json::json!({ "for": "1h", "reason": "db maintenance", "by": "ops" }),
+    )
+    .await;
+    assert_eq!(s["active"], true);
+    assert_eq!(s["reason"], "db maintenance");
+    assert_eq!(s["created_by"], "ops");
+    assert_eq!(
+        api_get(&state, "/api/oncall").await["silenced"]["id"],
+        s["id"]
+    );
+
+    // Incidents are still opened, acknowledged and resolved as usual.
+    fire_alerts(&state, 3).await;
+    let t0 = Timestamp::now();
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    escalation::tick(&state, &at(t0 + SignedDuration::from_mins(30)))
+        .await
+        .unwrap();
+    assert!(calls(&provider).is_empty());
+    let open = state.db.list(true, 10).await.unwrap();
+    assert_eq!(open.len(), 3);
+    // The cursor doesn't move while held.
+    assert!(open.iter().all(|i| i.step_index == 0 && i.attempt == 0));
+    // Acked or resolved during the silence: never paged.
+    let by_title = |t: &str| open.iter().find(|i| i.title == t).unwrap().id.clone();
+    let acked = by_title("Alert0");
+    send(
+        &state,
+        "POST",
+        &format!("/api/incidents/{acked}/ack"),
+        Some("api-secret"),
+        "{}".into(),
+    )
+    .await;
+    send(
+        &state,
+        "POST",
+        "/webhook/grafana",
+        Some("hook-secret"),
+        alert("resolved", "Alert1"),
+    )
+    .await;
+
+    // Once it expires, what is still triggered pages from where it left off.
+    escalation::tick(&state, &at(t0 + SignedDuration::from_mins(61)))
+        .await
+        .unwrap();
+    assert_eq!(calls(&provider), ["+15550000001"]);
+    let paged = state.db.get(&by_title("Alert2")).await.unwrap().unwrap();
+    assert_eq!(paged.attempt, 1);
+}
+
+#[tokio::test]
+async fn removing_a_silence_resumes_paging() {
+    let (state, provider) = setup().await;
+    let s = silence(&state, serde_json::json!({ "for": "2h", "by": "  " })).await;
+    let id = s["id"].as_str().unwrap();
+    assert_eq!(s["created_by"], "api");
+    fire_alerts(&state, 1).await;
+    let t0 = Timestamp::now();
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert!(calls(&provider).is_empty());
+    assert_eq!(
+        api_get(&state, "/api/silences")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A typo in a field name is rejected, and the silence stays.
+    let (status, _) = send(
+        &state,
+        "DELETE",
+        &format!("/api/silences/{id}"),
+        Some("api-secret"),
+        serde_json::json!({ "byy": "alice" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, removed) = send(
+        &state,
+        "DELETE",
+        &format!("/api/silences/{id}"),
+        Some("api-secret"),
+        serde_json::json!({ "by": "alice" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["active"], false);
+    assert_eq!(removed["removed_by"], "alice");
+    escalation::tick(&state, &at(t0)).await.unwrap();
+    assert_eq!(calls(&provider), ["+15550000001"]);
+
+    // Gone from the active list, still in the history.
+    assert!(api_get(&state, "/api/silences")
+        .await
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(api_get(&state, "/api/silences?all=true").await[0]["id"], id);
+    assert!(api_get(&state, "/api/oncall").await["silenced"].is_null());
+
+    let delete = |uri: String| {
+        let state = state.clone();
+        async move {
+            send(&state, "DELETE", &uri, Some("api-secret"), "{}".into())
+                .await
+                .0
+        }
+    };
+    assert_eq!(
+        delete(format!("/api/silences/{id}")).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        delete("/api/silences/nope".into()).await,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn overlapping_silences_hold_until_the_last_ends() {
+    let (state, provider) = setup().await;
+    silence(&state, serde_json::json!({ "for": "1h" })).await;
+    silence(&state, serde_json::json!({ "for": "3h" })).await;
+    fire_alerts(&state, 1).await;
+    let t0 = Timestamp::now();
+    escalation::tick(&state, &at(t0 + SignedDuration::from_mins(90)))
+        .await
+        .unwrap();
+    assert!(calls(&provider).is_empty());
+    escalation::tick(&state, &at(t0 + SignedDuration::from_mins(181)))
+        .await
+        .unwrap();
+    assert_eq!(calls(&provider).len(), 1);
+}
+
+#[tokio::test]
+async fn rejects_bad_silences() {
+    let (state, _) = setup().await;
+    let post = |body: String| {
+        let state = state.clone();
+        async move {
+            send(&state, "POST", "/api/silences", Some("api-secret"), body)
+                .await
+                .0
+        }
+    };
+    let past = (Timestamp::now() - SignedDuration::from_mins(1)).to_string();
+    // Stored in whole seconds, so this would end before it started.
+    let next_second = Timestamp::from_second(Timestamp::now().as_second())
+        .unwrap()
+        .checked_add(SignedDuration::from_millis(999))
+        .unwrap()
+        .to_string();
+    let too_far = (Timestamp::now() + SignedDuration::from_hours(8 * 24)).to_string();
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "for": "1h", "until": too_far }),
+        serde_json::json!({ "for": "8d" }),
+        serde_json::json!({ "for": "99999999999d" }),
+        serde_json::json!({ "for": "2 hours" }),
+        serde_json::json!({ "for": "0s" }),
+        serde_json::json!({ "until": past }),
+        serde_json::json!({ "until": next_second }),
+        serde_json::json!({ "until": too_far }),
+        serde_json::json!({ "until": "tomorrow" }),
+        serde_json::json!({ "for": "1h", "reason": "x".repeat(501) }),
+        serde_json::json!({ "for": "1h", "by": "x".repeat(101) }),
+    ] {
+        assert_eq!(
+            post(body.to_string()).await,
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+    // A typo in a field name isn't silently ignored.
+    assert_eq!(
+        post(serde_json::json!({ "for": "1h", "reson": "x" }).to_string()).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, _) = send(&state, "POST", "/api/silences", None, "{}".into()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(state
+        .db
+        .active_silence(Timestamp::now().as_second())
+        .await
+        .unwrap()
+        .is_none());
+    // An RFC 3339 end time works too.
+    let until = (Timestamp::now() + SignedDuration::from_hours(2)).to_string();
+    silence(&state, serde_json::json!({ "until": until })).await;
 }

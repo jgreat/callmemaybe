@@ -4,7 +4,8 @@
 //! - `POST /callbacks/{provider}/...`   call keypresses and text replies (provider-authenticated)
 //! - `GET  /healthz`                    liveness/readiness
 //! - `GET  /legal/...`                  SMS terms, privacy policy, consent form (if `legal` is set)
-//! - `/api/...`                         management API (bearer `api_token`; disabled if unset)
+//! - `/api/...`                         management API, including silences that hold paging
+//!   (bearer `api_token`; disabled if unset)
 
 use std::sync::Arc;
 
@@ -14,16 +15,18 @@ use axum::{
     http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tracing::{error, info};
 
 use crate::{
+    config::duration,
+    db::Silence,
     grafana::WebhookPayload,
     provider::{CallbackEvent, CallbackRequest},
     sms,
@@ -39,6 +42,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/incidents/{id}", get(get_incident))
         .route("/incidents/{id}/ack", post(ack_incident))
         .route("/incidents/{id}/resolve", post(resolve_incident))
+        .route("/silences", get(list_silences).post(create_silence))
+        .route("/silences/{id}", delete(remove_silence))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_token,
@@ -224,11 +229,16 @@ async fn provider_callback(
         .into_response())
 }
 
-async fn get_oncall(State(st): St) -> Response {
+async fn get_oncall(State(st): St) -> HttpResult {
     let now = Timestamp::now();
     let oncall = st.schedule.oncall_at(now);
     let next = st.schedule.next_at(now);
-    Json(json!({ "oncall": oncall, "next": next })).into_response()
+    let silenced = st
+        .db
+        .active_silence(now.as_second())
+        .await?
+        .map(|s| silence_view(s, now.as_second()));
+    Ok(Json(json!({ "oncall": oncall, "next": next, "silenced": silenced })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -320,5 +330,177 @@ async fn resolve_incident(State(st): St, Path(id): Path<String>) -> HttpResult {
             )
                 .into_response())
         }
+    }
+}
+
+/// The longest silence the API will create, so a typo can't hold paging for
+/// a year.
+const MAX_SILENCE: SignedDuration = SignedDuration::from_hours(7 * 24);
+const MAX_REASON_CHARS: usize = 500;
+const MAX_BY_CHARS: usize = 100;
+
+/// Who started or ended a silence: trimmed, `api` if not given. `None` if
+/// it's too long.
+fn silence_by(by: Option<String>) -> Option<String> {
+    let by = by.as_deref().map(str::trim).filter(|b| !b.is_empty());
+    match by {
+        Some(b) if b.chars().count() > MAX_BY_CHARS => None,
+        Some(b) => Some(b.to_string()),
+        None => Some("api".into()),
+    }
+}
+
+/// A silence plus whether it is holding pages right now.
+fn silence_view(s: Silence, now: i64) -> serde_json::Value {
+    let active = s.is_active(now);
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    v["active"] = active.into();
+    v
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSilence {
+    /// RFC 3339 end time.
+    #[serde(default)]
+    until: Option<String>,
+    /// Or a duration from now, e.g. `2h`.
+    #[serde(default, rename = "for")]
+    for_: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    by: Option<String>,
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (StatusCode::BAD_REQUEST, msg.into()).into_response()
+}
+
+/// Hold all paging until the silence ends or is removed.
+async fn create_silence(State(st): St, Json(body): Json<CreateSilence>) -> HttpResult {
+    let now = Timestamp::now();
+    let ends = match (&body.until, &body.for_) {
+        (Some(until), None) => match until.parse::<Timestamp>() {
+            Ok(t) => t,
+            Err(_) => {
+                return Ok(bad_request(format!(
+                "invalid until {until:?}: expected an RFC 3339 time such as 2026-12-06T02:00:00Z"
+            )))
+            }
+        },
+        (None, Some(dur)) => {
+            let Some(d) = duration::parse(dur) else {
+                return Ok(bad_request(format!(
+                    "invalid for {dur:?}: expected a whole number followed by s, m, h or d (e.g. 2h)"
+                )));
+            };
+            // Too long to add to the current time: certainly over the cap.
+            match SignedDuration::try_from(d)
+                .ok()
+                .and_then(|d| now.checked_add(d).ok())
+            {
+                Some(t) => t,
+                None => return Ok(bad_request("silence can't be longer than 7d")),
+            }
+        }
+        _ => return Ok(bad_request("give exactly one of until or for")),
+    };
+    // Stored in whole seconds: an end less than a second away would be
+    // stored as already over.
+    if ends.as_second() <= now.as_second() {
+        return Ok(bad_request("a silence must end in the future"));
+    }
+    if now.duration_until(ends) > MAX_SILENCE {
+        return Ok(bad_request("silence can't be longer than 7d"));
+    }
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    if reason.is_some_and(|r| r.chars().count() > MAX_REASON_CHARS) {
+        return Ok(bad_request(format!(
+            "reason can't be longer than {MAX_REASON_CHARS} characters"
+        )));
+    }
+    let Some(by) = silence_by(body.by) else {
+        return Ok(bad_request(format!(
+            "by can't be longer than {MAX_BY_CHARS} characters"
+        )));
+    };
+    let silence = st
+        .db
+        .create_silence(ends.as_second(), reason, &by, now.as_second())
+        .await?;
+    info!(
+        silence = %silence.id,
+        until = %ends,
+        by = ?by,
+        reason = ?reason.unwrap_or(""),
+        "silence created; paging held until it ends"
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(silence_view(silence, now.as_second())),
+    )
+        .into_response())
+}
+
+async fn list_silences(State(st): St, Query(q): Query<ListQuery>) -> HttpResult {
+    let now = Timestamp::now().as_second();
+    let silences = st
+        .db
+        .list_silences(q.all, now, q.limit.clamp(1, 500))
+        .await?;
+    Ok(Json(
+        silences
+            .into_iter()
+            .map(|s| silence_view(s, now))
+            .collect::<Vec<_>>(),
+    )
+    .into_response())
+}
+
+/// End a silence now. Paging resumes straight away, unless another silence
+/// is still active.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveSilence {
+    #[serde(default)]
+    by: Option<String>,
+}
+
+async fn remove_silence(
+    State(st): St,
+    Path(id): Path<String>,
+    body: Option<Json<RemoveSilence>>,
+) -> HttpResult {
+    let Some(by) = silence_by(body.and_then(|Json(b)| b.by)) else {
+        return Ok(bad_request(format!(
+            "by can't be longer than {MAX_BY_CHARS} characters"
+        )));
+    };
+    let now = Timestamp::now().as_second();
+    match st.db.remove_silence(&id, &by, now).await? {
+        Some(silence) => {
+            match st.db.active_silence(now).await? {
+                Some(other) => info!(
+                    silence = %silence.id,
+                    by = ?by,
+                    held_by = %other.id,
+                    until = %Timestamp::from_second(other.ends_at).unwrap_or_default(),
+                    "silence removed; another silence still holds paging"
+                ),
+                // The escalation loop logs that paging resumes.
+                None => info!(silence = %silence.id, by = ?by, "silence removed"),
+            }
+            st.wake.notify_one();
+            Ok(Json(silence_view(silence, now)).into_response())
+        }
+        None if st.db.get_silence(&id).await?.is_some() => {
+            Ok((StatusCode::CONFLICT, "silence already ended").into_response())
+        }
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
