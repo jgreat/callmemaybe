@@ -7,6 +7,9 @@
 
 const API = "/ui/api";
 const REFRESH_MS = 15000;
+/** Give up on an API call after this, so a stalled request can't leave a
+ * button disabled or a view waiting for good. */
+const API_TIMEOUT_MS = 30000;
 const BY_KEY = "callmemaybe.by";
 const SIGNED_OUT = "/ui/auth/signed-out";
 /** Where to come back to after signing in (sessionStorage). */
@@ -37,18 +40,30 @@ function h(tag, attrs = {}, ...children) {
   return el;
 }
 
-async function api(method, path, body) {
+/** Call the API. With `signedOut`, a Google "not signed in" answer returns
+ * `signedOut` instead of sending the browser to sign in. */
+async function api(method, path, body, { signedOut } = {}) {
   const opts = {
     method,
     credentials: "same-origin",
     headers: { "X-Callmemaybe-Dashboard": "1", Accept: "application/json" },
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const resp = await fetch(API + path, opts);
+  let resp;
+  let text;
+  try {
+    resp = await fetch(API + path, opts);
+    text = await resp.text();
+  } catch (e) {
+    if (e.name === "TimeoutError") throw new Error("The server didn't answer in time. Try again.");
+    throw e;
+  }
   const signIn = resp.status === 401 && resp.headers.get("X-Callmemaybe-Sign-In");
+  if (signIn && signedOut !== undefined) return signedOut;
   if (signIn) {
     // Google sign-in, and not signed in or the session expired. Come back
     // to this page (e.g. an incident) afterwards.
@@ -56,7 +71,6 @@ async function api(method, path, body) {
     location.assign(signIn);
     throw new Error("Signing in again…");
   }
-  const text = await resp.text();
   if (!resp.ok) {
     throw new Error(`${resp.status} ${text.trim() || resp.statusText}`);
   }
@@ -111,16 +125,53 @@ function showError(err) {
   }
 }
 
+/** Keys of controls whose action is still running. A refresh that draws
+ * them again draws them disabled, so they can't be pressed twice. */
+const busy = new Set();
+/** Counts finished actions. A refresh that began before an action finished
+ * may hold the state from before it, so it doesn't draw (see refreshOnce). */
+let actionsDone = 0;
+/** The key of a control that had focus when its action finished, for the
+ * next redraw to focus (the control itself stays disabled until then). */
+let focusAfterAction = null;
+
+/** The control in the view with `key`, if there is one. */
+function control(key) {
+  return key ? document.querySelector(`#view [data-key="${CSS.escape(key)}"]`) : null;
+}
+
 /** Run `fn` with `button` disabled, then refresh. */
 async function act(button, fn) {
+  const key = button.dataset.key;
+  const hadFocus = document.activeElement === button;
+  if (key) busy.add(key);
   button.disabled = true;
+  let done = false;
   try {
     await fn();
+    done = true;
     showError(null);
   } catch (e) {
     showError(e);
   } finally {
-    button.disabled = false;
+    actionsDone++;
+    if (key) busy.delete(key);
+    if (done && key) {
+      // A control drawn from the data stays disabled until the refresh
+      // below draws the new state, so it can't be pressed twice.
+      if (hadFocus) focusAfterAction = key;
+    } else {
+      // Nothing changed (or it's a form's own button): use it again now.
+      // A refresh may have drawn the button again meanwhile.
+      button.disabled = false;
+      const now = key ? control(key) : button;
+      if (now) now.disabled = false;
+      // Disabling a button, or drawing it again, drops its focus; give it back.
+      if (hadFocus && document.activeElement === document.body) {
+        if (now?.isConnected) now.focus();
+        else if (key) focusNearby();
+      }
+    }
   }
   await refresh();
 }
@@ -156,7 +207,10 @@ function incidentTable(list) {
     h("tbody", {}, list.map((inc) => h("tr", {},
       h("td", {}, inc.number),
       h("td", {}, statusCell(inc.status)),
-      h("td", { class: "wrap" }, h("a", { href: `#/incident/${encodeURIComponent(inc.id)}` }, inc.title)),
+      h("td", { class: "wrap" }, h("a", {
+        href: `#/incident/${encodeURIComponent(inc.id)}`,
+        "data-key": `incident:${inc.id}`,
+      }, inc.title)),
       h("td", {}, ago(inc.created_at)),
       h("td", { class: "wrap" }, inc.acknowledged_by ?? "")))));
 }
@@ -172,9 +226,37 @@ function cutOff(list, limit) {
     : "";
 }
 
+/** The `data-key` of the focused control in the view, if it has one. Controls
+ * that are drawn again on every refresh carry a key, so focus can follow. */
+function focusedKey() {
+  const el = document.activeElement;
+  return el && el.closest("#view") ? el.dataset.key ?? null : null;
+}
+
+/** Put focus back on the control with `key`, if a redraw took it away. */
+function restoreFocus(key) {
+  if (!key || document.activeElement !== document.body) return;
+  const el = control(key);
+  // A busy control can't take focus; act() gives it back when it's done.
+  if (el && !el.disabled) el.focus();
+  else if (!el) focusNearby();
+}
+
+/** Focus the view's next best place when the focused control is gone (an
+ * incident acknowledged, a silence ended): another action, or the heading. */
+function focusNearby() {
+  const el = document.querySelector("#view .actions button:not(:disabled)")
+    ?? document.querySelector("#view h1");
+  if (!el) return;
+  if (el.tagName === "H1") el.tabIndex = -1;
+  el.focus();
+}
+
 // --- Views -----------------------------------------------------------------
-// Each view draws its fixed parts (forms) once and returns a function that
-// redraws its data, so a refresh doesn't wipe what someone is typing.
+// Each view draws its fixed parts (forms) once and returns a refresh function.
+// That fetches the view's data and returns a function that draws it, so a
+// refresh doesn't wipe what someone is typing, and the drawing happens in one
+// step that can keep focus where it was.
 
 function overview(main) {
   const people = h("div", { class: "grid" });
@@ -204,17 +286,19 @@ function overview(main) {
   );
   return async (oc) => {
     const list = await api("GET", `/incidents?limit=${LIST_LIMIT}`);
-    people.replaceChildren(
-      h("div", { class: "card" },
-        h("div", { class: "muted" }, oc.oncall.is_override ? "On call (override)" : "On call"),
-        h("div", { class: "big" }, oc.oncall.person.name),
-        h("div", { class: "muted" }, "until ", time(oc.oncall.until))),
-      h("div", { class: "card" },
-        h("div", { class: "muted" }, "Backup"),
-        h("div", { class: "big" }, oc.next.name),
-        h("div", { class: "muted" }, "next in rotation")),
-    );
-    open.replaceChildren(cutOff(list, LIST_LIMIT), incidentTable(list));
+    return () => {
+      people.replaceChildren(
+        h("div", { class: "card" },
+          h("div", { class: "muted" }, oc.oncall.is_override ? "On call (override)" : "On call"),
+          h("div", { class: "big" }, oc.oncall.person.name),
+          h("div", { class: "muted" }, "until ", time(oc.oncall.until))),
+        h("div", { class: "card" },
+          h("div", { class: "muted" }, "Backup"),
+          h("div", { class: "big" }, oc.next.name),
+          h("div", { class: "muted" }, "next in rotation")),
+      );
+      open.replaceChildren(cutOff(list, LIST_LIMIT), incidentTable(list));
+    };
   };
 }
 
@@ -228,7 +312,7 @@ function incidents(main) {
   );
   return async () => {
     const list = await api("GET", `/incidents?limit=${LIST_LIMIT}${all.checked ? "&all=true" : ""}`);
-    table.replaceChildren(cutOff(list, LIST_LIMIT), incidentTable(list));
+    return () => table.replaceChildren(cutOff(list, LIST_LIMIT), incidentTable(list));
   };
 }
 
@@ -241,6 +325,7 @@ function incident(main, id) {
     const actions = h("div", { class: "actions" });
     if (inc.status === "triggered") {
       const ack = h("button", {
+        "data-key": `ack:${inc.id}`,
         onclick: () => act(ack, () => api("POST", `${path}/ack`, { by: by() })),
       }, "Acknowledge");
       actions.append(ack);
@@ -248,6 +333,7 @@ function incident(main, id) {
     if (inc.status !== "resolved") {
       const resolve = h("button", {
         class: "secondary",
+        "data-key": `resolve:${inc.id}`,
         onclick: () => {
           if (confirm(`Resolve #${inc.number}?`)) act(resolve, () => api("POST", `${path}/resolve`));
         },
@@ -264,8 +350,8 @@ function incident(main, id) {
     } else if (inc.status === "triggered") {
       escalation = h("span", { class: "muted" }, "finished: nobody more will be paged");
     }
-    box.replaceChildren(
-      h("h1", { class: "wrap" }, `#${inc.number} ${inc.title}`),
+    return () => box.replaceChildren(
+      h("h1", { class: "wrap", tabindex: -1, "data-key": `heading:${inc.id}` }, `#${inc.number} ${inc.title}`),
       h("div", { class: "card" },
         h("p", { class: "summary" }, inc.summary),
         h("dl", {},
@@ -344,16 +430,17 @@ function silences(main) {
   return async () => {
     const list = await api("GET", `/silences?limit=${LIST_LIMIT}${all.checked ? "&all=true" : ""}`);
     if (list.length === 0) {
-      table.replaceChildren(h("p", { class: "muted" }, all.checked ? "No silences." : "No active silences."));
-      return;
+      return () => table.replaceChildren(
+        h("p", { class: "muted" }, all.checked ? "No silences." : "No active silences."));
     }
-    table.replaceChildren(cutOff(list, LIST_LIMIT), h("table", {},
+    return () => table.replaceChildren(cutOff(list, LIST_LIMIT), h("table", {},
       h("thead", {}, h("tr", {},
         h("th", {}, "State"), h("th", {}, "From"), h("th", {}, "Until"),
         h("th", {}, "Reason"), h("th", {}, "By"), h("th", {}, ""))),
       h("tbody", {}, list.map((s) => {
         const end = h("button", {
           class: "danger",
+          "data-key": `end:${s.id}`,
           onclick: () => {
             if (confirm("End this silence? Paging resumes now.")) {
               act(end, () => api("DELETE", `/silences/${encodeURIComponent(s.id)}`, { by: by() }));
@@ -384,7 +471,7 @@ function schedule(main) {
     const note = truncated
       ? h("p", { class: "muted" }, "The schedule changes too often to list 4 weeks; shown until ", time(to), ".")
       : null;
-    table.replaceChildren(note ?? "", h("table", {},
+    return () => table.replaceChildren(note ?? "", h("table", {},
       h("thead", {}, h("tr", {},
         h("th", {}, "On call"), h("th", {}, "From"), h("th", {}, "Until"), h("th", {}, ""))),
       h("tbody", {}, shifts.map((s, i) => h("tr", {},
@@ -407,6 +494,7 @@ const routes = [
 
 function navigate() {
   generation++;
+  focusAfterAction = null;
   const main = document.getElementById("view");
   main.replaceChildren();
   showError(null);
@@ -425,38 +513,56 @@ function navigate() {
   refreshView = null;
 }
 
-/** The refresh in progress, and whether another was asked for meanwhile. */
-let refreshing = null;
-let refreshAgain = false;
+/** The current view's refreshes: the one in progress, and whether another
+ * was asked for meanwhile. A new view starts afresh, so a stalled refresh of
+ * the old view doesn't hold up the new one. */
+let refreshes = { gen: -1, running: null, again: false };
 
-/** Refresh one at a time, so an older answer can't draw over a newer one.
- * Asks that come in meanwhile are folded into one more refresh. */
+/** Refresh one at a time within a view, so an older answer can't draw over
+ * a newer one. Asks that come in meanwhile are folded into one more refresh. */
 function refresh() {
-  if (refreshing) {
-    refreshAgain = true;
-    return refreshing;
+  if (refreshes.gen !== generation) refreshes = { gen: generation, running: null, again: false };
+  const r = refreshes;
+  if (r.running) {
+    r.again = true;
+    return r.running;
   }
-  refreshing = (async () => {
+  r.running = (async () => {
     try {
       do {
-        refreshAgain = false;
-        await refreshOnce();
-      } while (refreshAgain);
+        r.again = false;
+        await refreshOnce(r.gen);
+      } while (r.again && r.gen === generation);
     } finally {
-      refreshing = null;
+      r.running = null;
     }
   })();
-  return refreshing;
+  return r.running;
 }
 
-async function refreshOnce() {
-  const gen = generation;
+async function refreshOnce(gen) {
+  const actions = actionsDone;
   try {
     const oc = await api("GET", "/oncall");
     if (gen !== generation) return;
-    banner(oc.silenced);
-    if (refreshView) await refreshView(oc);
+    const draw = refreshView ? await refreshView(oc) : null;
     if (gen !== generation) return;
+    // An action finished meanwhile, so this may be the state from before
+    // it (an enabled Acknowledge, say). act() has asked for another refresh.
+    if (actions !== actionsDone) return;
+    banner(oc.silenced);
+    if (draw) {
+      // Keep focus on a control that is drawn again.
+      const onBody = document.activeElement === document.body;
+      const key = focusedKey() ?? (onBody ? focusAfterAction : null);
+      focusAfterAction = null;
+      draw();
+      for (const k of busy) {
+        const el = control(k);
+        if (el) el.disabled = true;
+      }
+      restoreFocus(key);
+    }
     document.getElementById("updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (e) {
     if (gen === generation) showError(e);
@@ -486,7 +592,9 @@ async function start() {
         onclick: async () => {
           out.disabled = true;
           try {
-            await api("POST", "/logout");
+            // Not signed in any more (expired, or signed out in another
+            // tab) counts as signed out too.
+            await api("POST", "/logout", undefined, { signedOut: null });
             location.assign(SIGNED_OUT);
           } catch (e) {
             showError(`Signing out failed: ${e.message}`);
