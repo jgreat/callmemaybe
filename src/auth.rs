@@ -128,8 +128,12 @@ impl GoogleLogin {
             redirect_uri: format!("{base}{CALLBACK_PATH}"),
             secure: base.starts_with("https://"),
             key,
+            // No redirects: only the token_url that was checked (https) may
+            // answer, since the ID token's claims are trusted for coming
+            // straight from it, and the request carries the client secret.
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         }))
     }

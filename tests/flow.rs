@@ -1437,21 +1437,29 @@ type Forms = Arc<Mutex<Vec<Vec<(String, String)>>>>;
 /// records each form it was sent.
 async fn fake_google(claims: Arc<Mutex<serde_json::Value>>, forms: Forms) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-    let app = axum::Router::new().route(
-        "/token",
-        axum::routing::post(move |body: axum::body::Bytes| {
-            let claims = claims.clone();
-            let forms = forms.clone();
-            async move {
-                forms
-                    .lock()
-                    .unwrap()
-                    .push(serde_urlencoded::from_bytes(&body).unwrap());
-                let payload = B64.encode(claims.lock().unwrap().to_string());
-                axum::Json(serde_json::json!({ "id_token": format!("e30.{payload}.sig") }))
-            }
-        }),
-    );
+    let app = axum::Router::new()
+        // Sends the exchange elsewhere; the app mustn't follow.
+        .route(
+            "/moved",
+            axum::routing::post(|| async {
+                (StatusCode::TEMPORARY_REDIRECT, [("location", "/token")])
+            }),
+        )
+        .route(
+            "/token",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let claims = claims.clone();
+                let forms = forms.clone();
+                async move {
+                    forms
+                        .lock()
+                        .unwrap()
+                        .push(serde_urlencoded::from_bytes(&body).unwrap());
+                    let payload = B64.encode(claims.lock().unwrap().to_string());
+                    axum::Json(serde_json::json!({ "id_token": format!("e30.{payload}.sig") }))
+                }
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -1475,6 +1483,33 @@ fn cookie_pair(set: &[String], name: &str) -> String {
         .next()
         .unwrap()
         .to_string()
+}
+
+#[tokio::test]
+async fn google_token_exchange_does_not_follow_redirects() {
+    let claims = Arc::new(Mutex::new(serde_json::json!({})));
+    let forms: Forms = Default::default();
+    let google = fake_google(claims, forms.clone()).await;
+    let config = format!(
+        "{CONFIG}dashboard:\n  enabled: true\n  google:\n    client_id: cid\n    client_secret: csecret\n    domains: [example.com]\n    token_url: {google}/moved\n"
+    );
+    let (state, _) = setup_with(&config).await;
+    let (_, headers, _) = raw(&state, "GET", "/ui/auth/login", &[], "").await;
+    let location = headers["location"].to_str().unwrap().to_string();
+    let query: Vec<(String, String)> =
+        serde_urlencoded::from_str(location.split_once('?').unwrap().1).unwrap();
+    let st = &query.iter().find(|(k, _)| k == "state").unwrap().1;
+    let login_cookie = cookie_pair(&set_cookies(&headers), "cmm_login");
+
+    let callback = format!("/ui/auth/callback?code=c1&state={st}");
+    let (status, headers, _) =
+        raw(&state, "GET", &callback, &[("cookie", &login_cookie)], "").await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!set_cookies(&headers)
+        .iter()
+        .any(|c| c.starts_with("cmm_session=") && !c.starts_with("cmm_session=;")));
+    // The secret went only to the configured URL, not where it pointed.
+    assert!(forms.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
