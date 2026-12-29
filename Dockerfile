@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.100-trixie AS build
+FROM rust:1.101-trixie AS build
 
 WORKDIR /src
 
